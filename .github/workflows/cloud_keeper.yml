@@ -1,0 +1,76 @@
+name: MiniWorld 24/7 Cloud Keeper
+
+on:
+  workflow_dispatch:
+    inputs:
+      target_per_map:
+        description: "Rooms to hold per map"
+        required: false
+        default: "30"
+      preset_key:
+        description: "Map preset (both_main, hat_main, chat_main)"
+        required: false
+        default: "both_main"
+  schedule:
+    # Safety watchdog every 30m in case a self-chained run was skipped.
+    - cron: "*/30 * * * *"
+
+permissions:
+  contents: read
+  actions: write
+
+concurrency:
+  group: mw-cloud-keeper-singleton
+  cancel-in-progress: false
+
+jobs:
+  keep-rooms:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - name: Check if another run is already active
+        id: guard
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          ACTIVE=$(gh run list --workflow=cloud_keeper.yml --status=in_progress --json databaseId --jq "[.[] | select(.databaseId != ${{ github.run_id }})] | length")
+          if [ "$ACTIVE" -gt 0 ]; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "Another Cloud Keeper run is already active; exiting watchdog check."
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout repository
+        if: steps.guard.outputs.skip != 'true'
+        uses: actions/checkout@v4
+
+      - name: Install C++ build dependencies
+        if: steps.guard.outputs.skip != 'true'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends g++ libcurl4-openssl-dev nlohmann-json3-dev ca-certificates
+
+      - name: Compile standalone C++ Cloud Keeper
+        if: steps.guard.outputs.skip != 'true'
+        run: |
+          g++ -std=c++17 -O2 -Wall -Wextra cloud_keeper_standalone.cpp -o cloud_keeper -lcurl -pthread
+
+      - name: Hold Cloud rooms for 5h30m
+        if: steps.guard.outputs.skip != 'true'
+        env:
+          MW_BOT_POOL_JSON: ${{ secrets.MW_BOT_POOL_JSON }}
+          MW_SELF_UIN: ${{ vars.MW_SELF_UIN || '1320892358' }}
+          MW_TARGET_PER_MAP: ${{ inputs.target_per_map || vars.MW_TARGET_PER_MAP || '30' }}
+          MW_PRESET_KEY: ${{ inputs.preset_key || vars.MW_PRESET_KEY || 'both_main' }}
+          MW_MAX_PLAYER: ${{ vars.MW_MAX_PLAYER || '6' }}
+          MW_PASSWORD: ${{ secrets.MW_PASSWORD || '' }}
+          MW_RUN_SECONDS: "19800"
+        run: ./cloud_keeper
+
+      - name: Self-trigger next 5h30m cycle
+        if: always() && steps.guard.outputs.skip != 'true' && cancelled() == false
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh workflow run cloud_keeper.yml || true
