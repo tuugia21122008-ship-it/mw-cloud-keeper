@@ -32,6 +32,7 @@ jobs:
         id: guard
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
         run: |
           ACTIVE=$(gh run list --workflow=cloud_keeper.yml --status=in_progress --json databaseId --jq "[.[] | select(.databaseId != ${{ github.run_id }})] | length")
           if [ "$ACTIVE" -gt 0 ]; then
@@ -72,5 +73,6 @@ jobs:
         if: always() && steps.guard.outputs.skip != 'true' && cancelled() == false
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
         run: |
           gh workflow run cloud_keeper.yml || true
