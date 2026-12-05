@@ -68,6 +68,9 @@ namespace CONFIG {
     constexpr const char* ACCHM_HTTP_KEY = "#PbW9ssN6H^MxE*vGe9B5r#jX4$sJrdK";
     constexpr const char* CLOUD_BASE_URL = "http://cs-gsmgr-hk.miniworldgame.com";
     constexpr const char* CLOUD_API_URL = "http://cs-apiserver-hk.miniworldgame.com";
+    constexpr const char* CHATPUSH_LB_HOST = "http://chatpush.miniworldgame.com:19601";
+    constexpr const char* CHATPUSH_KEY = "#Chat@Push.99#";
+    constexpr uint8_t CP_ENC_KEY[4] = {18, 35, 52, 69};
     constexpr uint8_t XXTEA_KEY[16] = {
         0xb4, 0x8e, 0x6e, 0xf4, 0x4e, 0xd1, 0x3e, 0xee,
         0x60, 0x61, 0x41, 0x75, 0x0e, 0x72, 0x9c, 0xf4
@@ -838,6 +841,34 @@ AuthToken ensureAuth(bool forceRotate = false) {
     return gActiveAuth;
 }
 
+AuthToken ensureAuthForUin(int64_t targetUin) {
+    if (targetUin <= 1000) return ensureAuth(false);
+    double now = nowSec();
+    {
+        std::lock_guard<std::mutex> lk(gAuthMtx);
+        auto it = gAuthByUin.find(targetUin);
+        if (it != gAuthByUin.end() && !it->second.s2.empty() && (now - it->second.ts < CONFIG::AUTH_TTL_SEC)) {
+            return it->second;
+        }
+        for (const auto& acc : gPool) {
+            if (acc.uin == targetUin) {
+                AuthToken tok;
+                if (loginAccountForS2(acc, tok)) {
+                    gAuthByUin[targetUin] = tok;
+                    return tok;
+                }
+                break;
+            }
+        }
+    }
+    return ensureAuth(false);
+}
+
+void invalidateAuthForUin(int64_t targetUin) {
+    std::lock_guard<std::mutex> lk(gAuthMtx);
+    gAuthByUin.erase(targetUin);
+}
+
 bool isOwnedUin(const std::string& uin) {
     std::lock_guard<std::mutex> lk(gAuthMtx);
     return gOwnedUins.count(trim(uin)) > 0;
@@ -880,7 +911,15 @@ std::vector<json> listMapRooms(const std::string& wid) {
                 if (rid.empty()) continue;
                 size_t us = rid.find('_');
                 std::string owner = (us != std::string::npos) ? rid.substr(0, us) : "";
-                out.push_back(json{{"room_id", rid}, {"map_id", wid}, {"owner_uin", owner}});
+                json uinList = json::array();
+                if (item.contains("uinList") && item["uinList"].is_array()) {
+                    for (const auto& u : item["uinList"]) {
+                        std::string usStr = u.is_string() ? u.get<std::string>()
+                                          : (u.is_number_integer() ? std::to_string(u.get<int64_t>()) : "");
+                        if (!usStr.empty()) uinList.push_back(usStr);
+                    }
+                }
+                out.push_back(json{{"room_id", rid}, {"map_id", wid}, {"owner_uin", owner}, {"uin_list", uinList}});
             }
         }
         return out;
@@ -924,6 +963,293 @@ json createCloudRoom(const std::string& wid, int maxPlayer, const std::string& p
         return json{{"ok", false}, {"code", code}, {"msg", jstr(data, "msg")}};
     }
     return json{{"ok", false}, {"error", "create_failed"}};
+}
+
+json closeCloudRoom(const std::string& roomId, const std::string& mapId = "") {
+    std::string rid = trim(roomId);
+    if (rid.empty()) return json{{"ok", false}, {"error", "empty_room_id"}};
+    std::string wid = trim(mapId);
+
+    int64_t ownerUin = 0;
+    size_t usPos = rid.find('_');
+    if (usPos != std::string::npos) {
+        std::string pref = rid.substr(0, usPos);
+        if (isAllDigits(pref)) {
+            try { ownerUin = std::stoll(pref); } catch (...) {}
+        }
+    }
+
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        if (attempt > 0 && ownerUin > 1000) invalidateAuthForUin(ownerUin);
+        AuthToken tok = (ownerUin > 1000) ? ensureAuthForUin(ownerUin) : ensureAuth(attempt > 0);
+        if (tok.s2.empty()) return json{{"ok", false}, {"room_id", rid}, {"error", "no_s2"}};
+
+        int64_t ts = (int64_t)nowSec();
+        std::string auth = md5Hex(tok.s2 + std::to_string(ts));
+        std::string url = std::string(CONFIG::CLOUD_BASE_URL) + "/v2/room/close";
+        std::string body =
+            "uin=" + std::to_string(tok.uin) +
+            "&s2t=" + urlEncode(tok.s2t) +
+            "&ts=" + std::to_string(ts) +
+            "&auth=" + auth +
+            "&room_id=" + urlEncode(rid) +
+            "&appid=1002&apiid=999&cltapiid=999&channel=999" +
+            "&cltversion=" + std::to_string(CONFIG::APP_VER) +
+            "&version=" + urlEncode(CONFIG::APP_VER_STR) +
+            "&country=" + CONFIG::COUNTRY +
+            "&language=10&env=" + std::to_string(CONFIG::ENV);
+        if (!wid.empty()) body += "&aid=" + urlEncode(wid);
+
+        HttpResp hr = httpReq("POST", url, body, {
+            {"Content-Type", "application/x-www-form-urlencoded"}
+        }, 8000);
+        if (!hr.ok() && hr.body.empty()) {
+            if (attempt == 0) continue;
+            return json{{"ok", false}, {"room_id", rid}, {"error", hr.error}};
+        }
+        json data;
+        try { data = json::parse(hr.body); } catch (...) {
+            return json{{"ok", false}, {"room_id", rid}, {"error", "bad_json"}};
+        }
+        int code = (int)jint(data, "code", -1);
+        if (code == 0 || code == 1) {
+            return json{
+                {"ok", code == 0},
+                {"already_closed", code == 1},
+                {"code", code},
+                {"room_id", rid},
+                {"msg", jstr(data, "msg")}
+            };
+        }
+        if (attempt == 0) continue;
+        return json{{"ok", false}, {"code", code}, {"room_id", rid}, {"msg", jstr(data, "msg")}};
+    }
+    return json{{"ok", false}, {"room_id", rid}, {"error", "close_failed"}};
+}
+
+std::mutex gCpMtx;
+SockType gCpSock = BAD_SOCK;
+double gCpLastTs = 0.0;
+int64_t gCpSelfUin = CONFIG::DEFAULT_MAIN_UIN;
+
+void cpCloseUnlocked() {
+    if (gCpSock != BAD_SOCK) {
+        closeSock(gCpSock);
+        gCpSock = BAD_SOCK;
+    }
+}
+
+std::vector<uint8_t> cpEncrypt(const std::string& raw) {
+    std::vector<uint8_t> out(raw.size());
+    for (size_t i = 0; i < raw.size(); ++i) {
+        uint32_t val = (uint8_t)raw[i];
+        out[i] = (uint8_t)((((val << 3) + (val >> 5)) & 0xFF) ^ CONFIG::CP_ENC_KEY[i & 3]);
+    }
+    return out;
+}
+
+bool cpWsSendFrame(SockType s, const uint8_t* payload, size_t len, uint8_t opcode = 2) {
+    uint8_t mask[4];
+    randomBytes(mask, 4);
+    std::vector<uint8_t> frame;
+    frame.reserve(14 + len);
+    frame.push_back((uint8_t)(0x80 | (opcode & 0x0F)));
+    if (len < 126) {
+        frame.push_back((uint8_t)(0x80 | len));
+    } else if (len < 65536) {
+        frame.push_back(0x80 | 126);
+        frame.push_back((uint8_t)((len >> 8) & 0xFF));
+        frame.push_back((uint8_t)(len & 0xFF));
+    } else {
+        frame.push_back(0x80 | 127);
+        uint64_t n64 = len;
+        for (int i = 7; i >= 0; --i) {
+            frame.push_back((uint8_t)((n64 >> (i * 8)) & 0xFF));
+        }
+    }
+    frame.insert(frame.end(), mask, mask + 4);
+    for (size_t i = 0; i < len; ++i) frame.push_back(payload[i] ^ mask[i & 3]);
+    return sendAllBytes(s, frame.data(), frame.size());
+}
+
+SockType cpEnsureUnlocked(int64_t selfUin) {
+    double now = nowSec();
+    if (selfUin > 1000) gCpSelfUin = selfUin;
+    if (gCpSock != BAD_SOCK && (now - gCpLastTs < 180.0)) return gCpSock;
+    cpCloseUnlocked();
+
+    int64_t uin = (gCpSelfUin > 1000) ? gCpSelfUin : CONFIG::DEFAULT_MAIN_UIN;
+    int64_t ts = (int64_t)now;
+    std::string auth = md5Hex(std::to_string(ts) + CONFIG::CHATPUSH_KEY + std::to_string(uin));
+    std::string lbUrl = std::string(CONFIG::CHATPUSH_LB_HOST) + "/minilb/alloc/?uid=" + std::to_string(uin)
+                      + "&time=" + std::to_string(ts) + "&auth=" + auth;
+
+    HttpResp lbHttp = httpReq("GET", lbUrl, "", {}, 5000);
+    if (!lbHttp.ok()) return BAD_SOCK;
+    json lb;
+    try { lb = json::parse(lbHttp.body); } catch (...) { return BAD_SOCK; }
+    if (!lb.is_object() || jint(lb, "code", -1) != 0 || !lb.contains("data") || !lb["data"].is_object()) {
+        return BAD_SOCK;
+    }
+    std::string hostPort = jstr(lb["data"], "host");
+    std::string token = jstr(lb["data"], "token");
+    size_t colon = hostPort.find(':');
+    if (colon == std::string::npos) return BAD_SOCK;
+    std::string host = hostPort.substr(0, colon);
+    std::string portStr = hostPort.substr(colon + 1);
+
+    addrinfo hints{};
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_STREAM;
+    addrinfo* res = nullptr;
+    if (getaddrinfo(host.c_str(), portStr.c_str(), &hints, &res) != 0 || !res) return BAD_SOCK;
+    SockType sock = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
+    if (sock == BAD_SOCK) { freeaddrinfo(res); return BAD_SOCK; }
+    setSockTimeout(sock, 5000);
+    if (connect(sock, res->ai_addr, (int)res->ai_addrlen) != 0) {
+        freeaddrinfo(res);
+        closeSock(sock);
+        return BAD_SOCK;
+    }
+    freeaddrinfo(res);
+
+    uint8_t keyRaw[16];
+    randomBytes(keyRaw, 16);
+    std::string path = "/minigate/gate/?uid=" + std::to_string(uin) + "&token=" + token
+                     + "&time=" + std::to_string(ts) + "&auth=" + auth
+                     + "&cltversion=67345&apiid=999&reconnect=0";
+    std::string handshake =
+        "GET " + path + " HTTP/1.1\r\n"
+        "Host: " + hostPort + "\r\n"
+        "Upgrade: websocket\r\n"
+        "Connection: Upgrade\r\n"
+        "Sec-WebSocket-Key: " + base64Encode(keyRaw, 16) + "\r\n"
+        "Sec-WebSocket-Version: 13\r\n\r\n";
+    if (!sendAllBytes(sock, handshake.data(), handshake.size())) { closeSock(sock); return BAD_SOCK; }
+
+    std::string hdr;
+    char buf[2048];
+    while (hdr.find("\r\n\r\n") == std::string::npos) {
+        int r = (int)recv(sock, buf, sizeof(buf), 0);
+        if (r <= 0) { closeSock(sock); return BAD_SOCK; }
+        hdr.append(buf, (size_t)r);
+        if (hdr.size() > 16384) { closeSock(sock); return BAD_SOCK; }
+    }
+    if (hdr.substr(0, hdr.find("\r\n")).find("101") == std::string::npos) { closeSock(sock); return BAD_SOCK; }
+    gCpSock = sock;
+    gCpLastTs = nowSec();
+    return sock;
+}
+
+bool cpRoutemore(const std::string& evName, int64_t targetUin, const std::vector<json>& params, int64_t selfUin) {
+    std::lock_guard<std::mutex> lk(gCpMtx);
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        SockType sock = cpEnsureUnlocked(selfUin);
+        if (sock == BAD_SOCK) continue;
+        json args = json::array({evName, std::to_string(targetUin)});
+        for (const auto& p : params) args.push_back(p);
+        int64_t msec = nowMs() % 100000000LL;
+        json pkt = json::array({0, "buddysvr", "routemore", 0, msec, args, json::object()});
+        auto enc = cpEncrypt(pkt.dump(-1, ' ', false, json::error_handler_t::replace));
+        if (!cpWsSendFrame(sock, enc.data(), enc.size(), 2)) {
+            cpCloseUnlocked();
+            continue;
+        }
+        gCpLastTs = nowSec();
+        return true;
+    }
+    return false;
+}
+
+bool kickCrashUin(int64_t targetUin, int64_t selfUin) {
+    if (targetUin <= 1000 || isOwnedUin(std::to_string(targetUin))) return false;
+    bool ok = false;
+    ok = cpRoutemore("gm.kick", targetUin, {json{{"FreezeEndTime", 999999999}}}, selfUin) || ok;
+    ok = cpRoutemore("gm.kick", targetUin, {0}, selfUin) || ok;
+    ok = cpRoutemore("gm.kick", targetUin, {54188}, selfUin) || ok;
+    ok = cpRoutemore("data.capture", targetUin, {54188}, selfUin) || ok;
+    return ok;
+}
+
+int closeCloudRooms(const std::vector<std::pair<std::string, std::string>>& mapList, bool includeOtherOwners, bool dryRun) {
+    AuthToken auth = ensureAuth(false);
+    std::vector<std::future<std::pair<std::string, std::vector<json>>>> listFuts;
+    for (const auto& [wid, _mname] : mapList) {
+        listFuts.push_back(std::async(std::launch::async, [wid]() {
+            return std::make_pair(wid, listMapRooms(wid));
+        }));
+    }
+    struct TargetRoom { std::string rid; std::string wid; std::string owner; std::vector<std::string> uins; };
+    std::vector<TargetRoom> targets;
+    for (auto& f : listFuts) {
+        auto [wid, rms] = f.get();
+        for (const auto& rm : rms) {
+            std::string rid = jstr(rm, "room_id");
+            std::string ou = jstr(rm, "owner_uin");
+            if (rid.empty()) continue;
+            if (includeOtherOwners || isOwnedUin(ou)) {
+                std::vector<std::string> ul;
+                if (rm.contains("uin_list") && rm["uin_list"].is_array()) {
+                    for (const auto& u : rm["uin_list"]) {
+                        if (u.is_string()) ul.push_back(u.get<std::string>());
+                    }
+                }
+                targets.push_back({rid, wid, ou, std::move(ul)});
+            }
+        }
+    }
+    if (dryRun) {
+        std::printf("%s [keeper] DRY RUN would close %zu %s room(s)\n",
+                    timeStr().c_str(), targets.size(), includeOtherOwners ? "cloud" : "owned");
+        std::fflush(stdout);
+        return (int)targets.size();
+    }
+    if (targets.empty()) {
+        std::printf("%s [keeper] %s: 0 rooms live\n",
+                    timeStr().c_str(), includeOtherOwners ? "close_all" : "close_owned");
+        std::fflush(stdout);
+        return 0;
+    }
+    std::vector<std::pair<TargetRoom, std::future<json>>> cfuts;
+    for (const auto& t : targets) {
+        cfuts.push_back({t, std::async(std::launch::async, [t]() {
+            return closeCloudRoom(t.rid, t.wid);
+        })});
+    }
+    int closed = 0;
+    int kicked = 0;
+    std::unordered_set<int64_t> kickedUins;
+    for (auto& [t, f] : cfuts) {
+        json r = f.get();
+        if (r.value("ok", false) || r.value("already_closed", false)) ++closed;
+        if (includeOtherOwners) {
+            std::vector<int64_t> kickList;
+            for (const auto& us : t.uins) {
+                if (isAllDigits(us)) {
+                    int64_t u = std::stoll(us);
+                    if (u > 1000 && !isOwnedUin(us) && !kickedUins.count(u)) {
+                        kickList.push_back(u);
+                        kickedUins.insert(u);
+                    }
+                }
+            }
+            if (isAllDigits(t.owner)) {
+                int64_t u = std::stoll(t.owner);
+                if (u > 1000 && !isOwnedUin(t.owner) && !kickedUins.count(u)) {
+                    kickList.push_back(u);
+                    kickedUins.insert(u);
+                }
+            }
+            for (size_t i = 0; i < std::min<size_t>(kickList.size(), 6); ++i) {
+                if (kickCrashUin(kickList[i], auth.uin)) ++kicked;
+            }
+        }
+    }
+    std::printf("%s [keeper] %s: closed %d/%zu room(s), kicked %d non-owned UIN(s)\n",
+                timeStr().c_str(), includeOtherOwners ? "close_all" : "close_owned",
+                closed, targets.size(), kicked);
+    std::fflush(stdout);
+    return closed;
 }
 
 std::vector<std::pair<std::string, std::string>> resolvePresetMaps(const std::string& preset) {
@@ -1024,10 +1350,15 @@ int main(int argc, char* argv[]) {
 
     bool runOnce = (envStr("MW_KEEPER_ONCE") == "1");
     bool dryRun = (envStr("MW_KEEPER_DRY") == "1");
+    std::string action = toLowerAscii(trim(envStr("MW_ACTION", "keep")));
+    bool closeOwnedOnly = (action == "close_owned" || action == "close" || envStr("MW_CLOSE_OWNED") == "1");
+    bool closeAll = (action == "close_all" || action == "close_other" || action == "close_others" || action == "all");
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "--once") runOnce = true;
         else if (a == "--dry") dryRun = true;
+        else if (a == "--close-owned") closeOwnedOnly = true;
+        else if (a == "--close-all") closeAll = true;
     }
 
     int targetPerMap = std::max(1, envInt("MW_TARGET_PER_MAP", 30));
@@ -1039,6 +1370,15 @@ int main(int argc, char* argv[]) {
 
     loadPoolAccounts();
     auto mapList = resolvePresetMaps(presetKey);
+
+    if (closeOwnedOnly || closeAll) {
+        closeCloudRooms(mapList, closeAll, dryRun);
+        cpCloseUnlocked();
+#ifndef _WIN32
+        curl_global_cleanup();
+#endif
+        return 0;
+    }
 
     std::atomic<bool> stopFlag{false};
     std::thread httpThread;
