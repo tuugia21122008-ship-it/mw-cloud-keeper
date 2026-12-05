@@ -1881,6 +1881,134 @@ std::string replaceAllStr(std::string s, const std::string& from, const std::str
     return s;
 }
 
+std::string formatTsLocal(int64_t ts) {
+    if (ts <= 0) return "-";
+    std::time_t tt = (std::time_t)ts;
+    std::tm tmv{};
+#ifdef _WIN32
+    localtime_s(&tmv, &tt);
+#else
+    localtime_r(&tt, &tmv);
+#endif
+    char buf[32]{};
+    std::strftime(buf, sizeof(buf), "%Y-%m-%d %H:%M:%S", &tmv);
+    return buf;
+}
+
+std::string intToIpv4Str(int64_t val) {
+    if (val <= 0) return "-";
+    uint32_t ip = (uint32_t)val;
+    return std::to_string((ip >> 24) & 0xFF) + "." + std::to_string((ip >> 16) & 0xFF)
+         + "." + std::to_string((ip >> 8) & 0xFF) + "." + std::to_string(ip & 0xFF);
+}
+
+json shequProfileGet(const std::string& actAndParams) {
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        AuthToken tok = ensureAuth(attempt > 0);
+        if (tok.s2.empty()) return json();
+        std::string tsStr = std::to_string((int64_t)nowSec());
+        std::string uinStr = std::to_string(tok.uin);
+        std::string auth = md5Hex(tsStr + tok.s2 + uinStr);
+        std::string url = "http://shequ.miniworldgame.com:8080/miniw/profile/?" + actAndParams
+                        + "&json=1&time=" + tsStr + "&auth=" + auth + "&s2t=" + urlEncode(tok.s2t)
+                        + "&uin=" + uinStr + "&ver=" + CONFIG::APP_VER_STR
+                        + "&apiid=" + CONFIG::CHANNEL + "&lang=10&country=" + CONFIG::COUNTRY + "&apply_id=1";
+        HttpResp hr = httpReq("GET", url, "", {{"User-Agent", "MiniWorld/1.7.15"}, {"Accept", "*/*"}}, 8000);
+        if (!hr.ok() || hr.body.empty()) continue;
+        std::string txt = trim(hr.body);
+        if (txt.rfind("error", 0) == 0 || txt.rfind("fail", 0) == 0) continue;
+        try { return json::parse(txt); } catch (...) {}
+    }
+    return json();
+}
+
+json buildFullProfileEmbed(int64_t targetUin) {
+    std::string uStr = std::to_string(targetUin);
+    auto futBatch = std::async(std::launch::async, [uStr]() {
+        return shequProfileGet("act=getProfileBatch&op_uin_list=" + uStr);
+    });
+    auto futCreator = std::async(std::launch::async, [uStr]() {
+        return shequProfileGet("act=getCreatorInfo&op_uin=" + uStr);
+    });
+    auto futFriend = std::async(std::launch::async, [targetUin]() {
+        return cpQueryFriendInfo(targetUin);
+    });
+
+    json batch = futBatch.get();
+    json creator = futCreator.get();
+    json fi = futFriend.get();
+
+    json entry = json::object();
+    if (batch.is_array() && !batch.empty() && batch[0].is_object()) entry = batch[0];
+    else if (batch.is_object() && !batch.empty()) entry = batch;
+
+    json p = (entry.contains("profile") && entry["profile"].is_object()) ? entry["profile"] : entry;
+    json base = (entry.contains("baseinfo") && entry["baseinfo"].is_object()) ? entry["baseinfo"] : json::object();
+    if (base.empty() && fi.is_object() && fi.contains("baseinfo") && fi["baseinfo"].is_object()) {
+        base = fi["baseinfo"];
+    }
+    json extra = (base.contains("extra") && base["extra"].is_object()) ? base["extra"] : json::object();
+    json ri = json::object();
+    if (p.contains("RoleInfo") && p["RoleInfo"].is_object()) ri = p["RoleInfo"];
+    else if (base.contains("RoleInfo") && base["RoleInfo"].is_object()) ri = base["RoleInfo"];
+
+    std::string nick = jstr(ri, "NickName");
+    if (nick.empty()) nick = jstr(p, "NickName", jstr(p, "nickName", jstr(p, "name")));
+    bool found = !nick.empty() || !base.empty() || (fi.is_object() && !fi.empty());
+
+    bool online = fi.is_object() && fi.value("online", false);
+    json rs = (fi.is_object() && fi.contains("statusinfo")) ? parseLuaStatusinfo(fi["statusinfo"]) : json::object();
+    json rstat = (fi.is_object() && fi.contains("roomstatus") && fi["roomstatus"].is_object()) ? fi["roomstatus"] : json::object();
+    std::string rid = jstr(rs, "room_id", jstr(rstat, "roomid"));
+    std::string rname = jstr(rs, "room_name");
+    std::string rpwd = jstr(rs, "room_password");
+    std::string roomLine = (!rid.empty())
+        ? ("Trong phong `" + rid + "`" + (rname.empty() ? "" : (" (" + rname + ")")) + (rpwd.empty() ? "" : (" | Pass: `" + rpwd + "`")))
+        : (online ? "Online (ngoai sanh)" : "Offline");
+
+    auto valOr = [](const json& obj, const char* key, const std::string& def = "-") -> std::string {
+        if (!obj.is_object() || !obj.contains(key) || obj[key].is_null()) return def;
+        const auto& v = obj[key];
+        if (v.is_string()) { std::string s = trim(v.get<std::string>()); return s.empty() ? def : s; }
+        if (v.is_number_integer()) return std::to_string(v.get<int64_t>());
+        if (v.is_number_float()) return std::to_string(v.get<double>());
+        if (v.is_boolean()) return v.get<bool>() ? "Co" : "Khong";
+        return def;
+    };
+
+    json headerObj = (p.contains("header") && p["header"].is_object()) ? p["header"] : json::object();
+    json permObj = (p.contains("permission") && p["permission"].is_object()) ? p["permission"] : json::object();
+    json pCreator = (p.contains("creator") && p["creator"].is_object()) ? p["creator"] : json::object();
+    json relObj = (p.contains("relation") && p["relation"].is_object()) ? p["relation"] : json::object();
+
+    std::string headerUrl = jstr(headerObj, "url");
+    std::string clvStr = valOr(creator, "level", valOr(pCreator, "level"));
+    std::string mood = replaceAllStr(trim(jstr(p, "mood_text")), "\n", " ");
+    if (mood.empty()) mood = "-";
+    size_t skinsCount = (ri.contains("AvatarSkin") && ri["AvatarSkin"].is_array()) ? ri["AvatarSkin"].size() : 0;
+    bool miniShow = (jint(permObj, "display", 0) == 2);
+
+    std::string desc;
+    desc += "**UID:** `" + uStr + "` | **Trang thai:** **" + roomLine + "**\n";
+    desc += "**He dieu hanh:** " + valOr(extra, "DeviceSystem") + " (Model: " + valOr(extra, "DeviceModel") + ")\n";
+    desc += "**Mini Coin / Bean / Tong nap:** `" + valOr(base, "minicoin") + "` / `" + valOr(base, "minibean") + "` / `" + valOr(base, "MiniCoinTotal") + "`\n";
+    desc += "**Tree Level:** " + valOr(base, "level") + " | **Creator Level:** " + clvStr + "\n";
+    desc += "**Developer:** " + valOr(base, "isdeveloper") + " | **Khoa acc:** " + valOr(base, "isfreeze") + "\n";
+    desc += "**Tong luot tai:** " + valOr(p, "all_download_count") + " | **Ban be / Theo doi:** " + valOr(relObj, "friend_eachother") + " / " + valOr(relObj, "friend_beattention") + "\n";
+    desc += "**Tam trang:** " + mood + "\n";
+    desc += "**So skin avatar:** " + std::to_string(skinsCount) + " | **Mini Show:** " + (miniShow ? "Hien" : "An") + "\n";
+    desc += "**Dang nhap cuoi:** `" + formatTsLocal(jint(base, "LastLoginTime", 0)) + "` | **IP:** `" + intToIpv4Str(jint(base, "LastLoginIP", 0)) + "`";
+
+    json emb = {
+        {"title", "[Cloud GitHub] " + (nick.empty() ? ("UID " + uStr) : nick)},
+        {"description", desc.substr(0, 4000)},
+        {"color", found ? 0x57F287 : 0x5865F2},
+        {"footer", {{"text", "MiniWorld Cloud GitHub 24/7 | Ho so day du qua shequ + chatpush"}}}
+    };
+    if (!headerUrl.empty()) emb["thumbnail"] = {{"url", headerUrl}};
+    return emb;
+}
+
 json cloudInviteUid(int64_t desUin, const std::string& spec, const std::string& roomTitleIn, const std::string& password) {
     std::string wid = "36521411564844";
     std::string rid;
@@ -2158,26 +2286,15 @@ void handleDiscordCommand(const std::string& token, const json& msg) {
         return (p == std::string::npos) ? "" : trim(rest.substr(p + firstArg.size()));
     };
 
-    if (cmd == "checkuid" || cmd == "uid" || cmd == "check" || cmd == "hd" || cmd == "hoso") {
+    if (cmd == "checkuid" || cmd == "uid" || cmd == "check" || cmd == "hd" || cmd == "hoso" || cmd == "panel" || cmd == "menu" || cmd == "p") {
         std::string uStr = argAt(1);
-        if (!isAllDigits(uStr)) { discordReply(token, chId, msgId, "Dung: `?checkuid <UID>`"); return; }
+        if (uStr.empty() && (cmd == "panel" || cmd == "menu" || cmd == "p")) uStr = std::to_string(CONFIG::DEFAULT_MAIN_UIN);
+        if (!isAllDigits(uStr)) { discordReply(token, chId, msgId, "Dung: `?checkuid <UID>` hoac `?panel [UID]`"); return; }
         discordRest(token, "POST", "/channels/" + chId + "/typing", json::object());
-        json fi = cpQueryFriendInfo(std::stoll(uStr));
-        if (!fi.is_object() || fi.empty()) { discordReply(token, chId, msgId, "Khong lay duoc thong tin UID `" + uStr + "`."); return; }
-        std::string nick;
-        if (fi.contains("baseinfo") && fi["baseinfo"].is_object() && fi["baseinfo"].contains("RoleInfo") && fi["baseinfo"]["RoleInfo"].is_object()) {
-            nick = jstr(fi["baseinfo"]["RoleInfo"], "NickName");
-        }
-        bool online = fi.value("online", false);
-        json rs = parseLuaStatusinfo(fi.contains("statusinfo") ? fi["statusinfo"] : json());
-        std::string rid = jstr(rs, "room_id");
-        if (rid.empty() && fi.contains("roomstatus") && fi["roomstatus"].is_object()) rid = jstr(fi["roomstatus"], "roomid");
-        std::string rname = jstr(rs, "room_name");
-        std::string rpwd = jstr(rs, "room_password");
-        std::string out = "**[Cloud GitHub] UID `" + uStr + "`** | Ten: **" + (nick.empty() ? "?" : nick)
-                        + "** | Trang thai: **" + (online ? "ONLINE" : "OFFLINE") + "**";
-        if (!rid.empty()) out += "\nPhong: `" + rid + "`" + (rname.empty() ? "" : (" (" + rname + ")")) + (rpwd.empty() ? "" : (" | Pass: `" + rpwd + "`"));
-        discordReply(token, chId, msgId, out);
+        json emb = buildFullProfileEmbed(std::stoll(uStr));
+        json payload = {{"embeds", json::array({emb})}};
+        if (!msgId.empty()) payload["message_reference"] = {{"message_id", msgId}, {"fail_if_not_exists", false}};
+        discordRest(token, "POST", "/channels/" + chId + "/messages", payload);
         return;
     }
 
