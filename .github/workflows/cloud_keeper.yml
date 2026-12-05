@@ -3,6 +3,15 @@ name: MiniWorld 24/7 Cloud Keeper
 on:
   workflow_dispatch:
     inputs:
+      action:
+        description: "Action (keep = 24/7 hold, close_owned = close pool/self rooms, close_all = close & kick all rooms on preset)"
+        required: false
+        default: "keep"
+        type: choice
+        options:
+          - keep
+          - close_owned
+          - close_all
       target_per_map:
         description: "Rooms to hold per map"
         required: false
@@ -57,11 +66,12 @@ jobs:
         run: |
           g++ -std=c++17 -O2 -Wall -Wextra cloud_keeper_standalone.cpp -o cloud_keeper -lcurl -pthread
 
-      - name: Hold Cloud rooms for 5h30m
+      - name: Run Cloud Keeper
         if: steps.guard.outputs.skip != 'true'
         env:
           MW_BOT_POOL_JSON: ${{ secrets.MW_BOT_POOL_JSON }}
           MW_SELF_UIN: ${{ vars.MW_SELF_UIN || '1320892358' }}
+          MW_ACTION: ${{ inputs.action || 'keep' }}
           MW_TARGET_PER_MAP: ${{ inputs.target_per_map || vars.MW_TARGET_PER_MAP || '30' }}
           MW_PRESET_KEY: ${{ inputs.preset_key || vars.MW_PRESET_KEY || 'all_4' }}
           MW_MAX_PLAYER: ${{ vars.MW_MAX_PLAYER || '6' }}
@@ -70,7 +80,7 @@ jobs:
         run: ./cloud_keeper
 
       - name: Self-trigger next 5h30m cycle
-        if: always() && steps.guard.outputs.skip != 'true' && cancelled() == false
+        if: always() && steps.guard.outputs.skip != 'true' && cancelled() == false && inputs.action != 'close_owned' && inputs.action != 'close_all'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
