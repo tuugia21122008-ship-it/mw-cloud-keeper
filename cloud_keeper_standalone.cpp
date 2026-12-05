@@ -85,7 +85,7 @@ namespace CONFIG {
     constexpr double SYNC_INTERVAL_SEC = 3.0;
     constexpr int TARGET_BUFFER = 4;
     constexpr int MAX_ENSURE_PER_MAP = 6;
-    constexpr int MAX_CREATES_PER_TICK = 12;
+    constexpr int MAX_CREATES_PER_TICK = 20;
     constexpr double PENDING_COUNT_TTL_SEC = 10.0;
     constexpr double PENDING_MAX_TTL_SEC = 20.0;
 }
@@ -928,15 +928,37 @@ json createCloudRoom(const std::string& wid, int maxPlayer, const std::string& p
 
 std::vector<std::pair<std::string, std::string>> resolvePresetMaps(const std::string& preset) {
     std::string k = toLowerAscii(trim(preset));
+    if (k == "all_4" || k == "all4" || k == "4map" || k == "all") {
+        return {
+            {"36521411564844", "Hat (Moi)"},
+            {"2750024525865", "Tro chuyen New"},
+            {"28979242605730", "tro chuyen"},
+            {"93841824859991", "Hat Version New"}
+        };
+    }
     if (k == "hat" || k == "hat_main" || k == "36521411564844") {
         return {{"36521411564844", "Hat (Moi)"}};
+    }
+    if (k == "hat_vnew" || k == "hatvnew" || k == "93841824859991") {
+        return {{"93841824859991", "Hat Version New"}};
     }
     if (k == "chat" || k == "chat_main" || k == "2750024525865") {
         return {{"2750024525865", "Tro chuyen New"}};
     }
+    if (k == "chat_old" || k == "trochuyen" || k == "28979242605730") {
+        return {{"28979242605730", "tro chuyen"}};
+    }
+    if (k == "both_main" || k == "2map") {
+        return {
+            {"36521411564844", "Hat (Moi)"},
+            {"2750024525865", "Tro chuyen New"}
+        };
+    }
     return {
         {"36521411564844", "Hat (Moi)"},
-        {"2750024525865", "Tro chuyen New"}
+        {"2750024525865", "Tro chuyen New"},
+        {"28979242605730", "tro chuyen"},
+        {"93841824859991", "Hat Version New"}
     };
 }
 
@@ -1010,7 +1032,7 @@ int main(int argc, char* argv[]) {
 
     int targetPerMap = std::max(1, envInt("MW_TARGET_PER_MAP", 30));
     int maxPlayer = std::max(1, std::min(envInt("MW_MAX_PLAYER", 6), 40));
-    std::string presetKey = envStr("MW_PRESET_KEY", "both_main");
+    std::string presetKey = envStr("MW_PRESET_KEY", "all_4");
     std::string password = envStr("MW_PASSWORD", "");
     int runSeconds = envInt("MW_RUN_SECONDS", 0);
     int httpPort = envInt("PORT", envInt("MW_HTTP_PORT", 0));
