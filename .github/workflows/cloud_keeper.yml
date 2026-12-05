@@ -4,12 +4,13 @@ on:
   workflow_dispatch:
     inputs:
       action:
-        description: "Action (keep = 24/7 hold, close_owned = close pool/self rooms, close_all = close & kick all rooms on preset)"
+        description: "Action (keep = 24/7 hold, close_other = close non-owned rooms, close_owned = close own rooms, close_all = close all)"
         required: false
         default: "keep"
         type: choice
         options:
           - keep
+          - close_other
           - close_owned
           - close_all
       target_per_map:
@@ -59,17 +60,18 @@ jobs:
         if: steps.guard.outputs.skip != 'true'
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends g++ libcurl4-openssl-dev nlohmann-json3-dev ca-certificates
+          sudo apt-get install -y --no-install-recommends g++ libcurl4-openssl-dev libssl-dev nlohmann-json3-dev ca-certificates
 
       - name: Compile standalone C++ Cloud Keeper
         if: steps.guard.outputs.skip != 'true'
         run: |
-          g++ -std=c++17 -O2 -Wall -Wextra cloud_keeper_standalone.cpp -o cloud_keeper -lcurl -pthread
+          g++ -std=c++17 -O2 -Wall -Wextra cloud_keeper_standalone.cpp -o cloud_keeper -lcurl -lssl -lcrypto -pthread
 
       - name: Run Cloud Keeper
         if: steps.guard.outputs.skip != 'true'
         env:
           MW_BOT_POOL_JSON: ${{ secrets.MW_BOT_POOL_JSON }}
+          DISCORD_TOKEN: ${{ secrets.DISCORD_TOKEN || '' }}
           MW_SELF_UIN: ${{ vars.MW_SELF_UIN || '1320892358' }}
           MW_ACTION: ${{ inputs.action || 'keep' }}
           MW_TARGET_PER_MAP: ${{ inputs.target_per_map || vars.MW_TARGET_PER_MAP || '30' }}
@@ -80,7 +82,7 @@ jobs:
         run: ./cloud_keeper
 
       - name: Self-trigger next 5h30m cycle
-        if: always() && steps.guard.outputs.skip != 'true' && cancelled() == false && inputs.action != 'close_owned' && inputs.action != 'close_all'
+        if: always() && steps.guard.outputs.skip != 'true' && cancelled() == false && inputs.action != 'close_owned' && inputs.action != 'close_all' && inputs.action != 'close_other'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
