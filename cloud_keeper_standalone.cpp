@@ -1654,6 +1654,26 @@ void handleDiscordCommand(const std::string& token, const json& msg) {
         return (idx < parts.size()) ? parts[idx] : def;
     };
 
+    if (cmd == "help" || cmd == "lenh" || cmd == "commands" || cmd == "h") {
+        json embed = {
+            {"title", "[Cloud GitHub] Danh Sach Lenh 24/7"},
+            {"description", "Tien to `?`, `!` hoac `.` | Preset: `all_4`, `both_main`, `hat_main`, `chat_main`, `chat_old`, `hat_vnew`"},
+            {"color", 0x2ECC71},
+            {"fields", json::array({
+                {{"name", "Lenh GitHub 24/7"}, {"value",
+                    "`?dongkhac [preset]` (`?dckhac`, `?kickcloud`) - Dong/kick phong nguoi khac, giu phong minh\n"
+                    "`?dongcloud [preset|all]` (`?tatcloud`, `?dc`) - Tat treo & dong phong (`all` = dong sach)\n"
+                    "`?treocloud [so] [preset]` (`?tc`, `?mc`) - Bat/doi so phong treo\n"
+                    "`?cloudstatus` (`?ghstatus`) - Xem JSON trang thai treo\n"
+                    "`?help` (`?lenh`) - Xem bang lenh nay"}, {"inline", false}}
+            })}
+        };
+        json payload = {{"embeds", json::array({embed})}};
+        if (!msgId.empty()) payload["message_reference"] = {{"message_id", msgId}, {"fail_if_not_exists", false}};
+        discordRest(token, "POST", "/channels/" + chId + "/messages", payload);
+        return;
+    }
+
     if (cmd == "dongkhac" || cmd == "dongcloudkhac" || cmd == "dckhac" || cmd == "kickcloud" || cmd == "clearcloud") {
         std::string pkey;
         { std::lock_guard<std::mutex> lk(gHoldMtx); pkey = !argAt(1).empty() ? argAt(1) : gHoldPreset; }
