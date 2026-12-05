@@ -8,9 +8,9 @@ on:
         required: false
         default: "30"
       preset_key:
-        description: "Map preset (both_main, hat_main, chat_main)"
+        description: "Map preset (all_4, both_main, hat_main, chat_main, chat_old, hat_vnew)"
         required: false
-        default: "both_main"
+        default: "all_4"
   schedule:
     # Safety watchdog every 30m in case a self-chained run was skipped.
     - cron: "*/30 * * * *"
@@ -63,7 +63,7 @@ jobs:
           MW_BOT_POOL_JSON: ${{ secrets.MW_BOT_POOL_JSON }}
           MW_SELF_UIN: ${{ vars.MW_SELF_UIN || '1320892358' }}
           MW_TARGET_PER_MAP: ${{ inputs.target_per_map || vars.MW_TARGET_PER_MAP || '30' }}
-          MW_PRESET_KEY: ${{ inputs.preset_key || vars.MW_PRESET_KEY || 'both_main' }}
+          MW_PRESET_KEY: ${{ inputs.preset_key || vars.MW_PRESET_KEY || 'all_4' }}
           MW_MAX_PLAYER: ${{ vars.MW_MAX_PLAYER || '6' }}
           MW_PASSWORD: ${{ secrets.MW_PASSWORD || '' }}
           MW_RUN_SECONDS: "19800"
