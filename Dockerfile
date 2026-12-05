@@ -1,12 +1,12 @@
 FROM debian:bookworm-slim AS builder
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    g++ libcurl4-openssl-dev nlohmann-json3-dev ca-certificates \
+    g++ libcurl4-openssl-dev libssl-dev nlohmann-json3-dev ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /src
 COPY cloud_keeper_standalone.cpp .
-RUN g++ -std=c++17 -O2 -Wall -Wextra cloud_keeper_standalone.cpp -o /cloud_keeper -lcurl -pthread
+RUN g++ -std=c++17 -O2 -Wall -Wextra cloud_keeper_standalone.cpp -o /cloud_keeper -lcurl -lssl -lcrypto -pthread
 
 FROM debian:bookworm-slim
 

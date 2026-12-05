@@ -21,6 +21,8 @@ inline void closeSock(SockType s) { if (s != BAD_SOCK) closesocket(s); }
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <openssl/err.h>
+#include <openssl/ssl.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <unistd.h>
@@ -136,6 +138,19 @@ bool isAllDigits(const std::string& s) {
     if (s.empty()) return false;
     for (char c : s) if (c < '0' || c > '9') return false;
     return true;
+}
+
+std::vector<std::string> splitWords(const std::string& s) {
+    std::vector<std::string> out;
+    size_t i = 0;
+    while (i < s.size()) {
+        while (i < s.size() && (uint8_t)s[i] <= 0x20) ++i;
+        size_t j = i;
+        while (j < s.size() && (uint8_t)s[j] > 0x20) ++j;
+        if (j > i) out.push_back(s.substr(i, j - i));
+        i = j;
+    }
+    return out;
 }
 
 std::string timeStr() {
@@ -389,6 +404,12 @@ HttpResp httpReq(const std::string& method, const std::string& url, const std::s
         curl_easy_setopt(curl, CURLOPT_POST, 1L);
         curl_easy_setopt(curl, CURLOPT_POSTFIELDS, body.data());
         curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE, (long)body.size());
+    } else if (method != "GET") {
+        curl_easy_setopt(curl, CURLOPT_CUSTOMREQUEST, method.c_str());
+        if (!body.empty()) {
+            curl_easy_setopt(curl, CURLOPT_POSTFIELDS, body.data());
+            curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE, (long)body.size());
+        }
     }
     CURLcode rc = curl_easy_perform(curl);
     if (rc == CURLE_OK) {
@@ -1171,44 +1192,77 @@ bool kickCrashUin(int64_t targetUin, int64_t selfUin) {
     return ok;
 }
 
-int closeCloudRooms(const std::vector<std::pair<std::string, std::string>>& mapList, bool includeOtherOwners, bool dryRun) {
+enum class CloseMode { OWNED_ONLY, OTHER_ONLY, ALL_ROOMS };
+
+struct RoomCloseDetail {
+    std::string rid;
+    std::string wid;
+    std::string mname;
+    std::string owner;
+    bool closedApi = false;
+    int kicked = 0;
+};
+
+struct CloseBatchResult {
+    std::vector<RoomCloseDetail> items;
+    int closedCnt = 0;
+    int kickedCnt = 0;
+};
+
+const char* closeModeLabel(CloseMode m) {
+    if (m == CloseMode::OTHER_ONLY) return "close_other";
+    if (m == CloseMode::ALL_ROOMS) return "close_all";
+    return "close_owned";
+}
+
+CloseBatchResult closeCloudRoomsDetailed(
+    const std::vector<std::pair<std::string, std::string>>& mapList,
+    CloseMode mode,
+    bool dryRun,
+    const std::set<std::string>& extraOwnedIds = {}
+) {
+    CloseBatchResult out;
     AuthToken auth = ensureAuth(false);
-    std::vector<std::future<std::pair<std::string, std::vector<json>>>> listFuts;
-    for (const auto& [wid, _mname] : mapList) {
-        listFuts.push_back(std::async(std::launch::async, [wid]() {
-            return std::make_pair(wid, listMapRooms(wid));
+    std::vector<std::future<std::tuple<std::string, std::string, std::vector<json>>>> listFuts;
+    for (const auto& [wid, mname] : mapList) {
+        listFuts.push_back(std::async(std::launch::async, [wid, mname]() {
+            return std::make_tuple(wid, mname, listMapRooms(wid));
         }));
     }
-    struct TargetRoom { std::string rid; std::string wid; std::string owner; std::vector<std::string> uins; };
+    struct TargetRoom { std::string rid; std::string wid; std::string mname; std::string owner; std::vector<std::string> uins; };
     std::vector<TargetRoom> targets;
     for (auto& f : listFuts) {
-        auto [wid, rms] = f.get();
+        auto [wid, mname, rms] = f.get();
         for (const auto& rm : rms) {
             std::string rid = jstr(rm, "room_id");
             std::string ou = jstr(rm, "owner_uin");
             if (rid.empty()) continue;
-            if (includeOtherOwners || isOwnedUin(ou)) {
+            bool mine = isOwnedUin(ou) || extraOwnedIds.count(rid) > 0;
+            bool take = (mode == CloseMode::ALL_ROOMS)
+                     || (mode == CloseMode::OWNED_ONLY && mine)
+                     || (mode == CloseMode::OTHER_ONLY && !mine);
+            if (take) {
                 std::vector<std::string> ul;
                 if (rm.contains("uin_list") && rm["uin_list"].is_array()) {
                     for (const auto& u : rm["uin_list"]) {
                         if (u.is_string()) ul.push_back(u.get<std::string>());
                     }
                 }
-                targets.push_back({rid, wid, ou, std::move(ul)});
+                targets.push_back({rid, wid, mname, ou, std::move(ul)});
             }
         }
     }
     if (dryRun) {
-        std::printf("%s [keeper] DRY RUN would close %zu %s room(s)\n",
-                    timeStr().c_str(), targets.size(), includeOtherOwners ? "cloud" : "owned");
+        std::printf("%s [keeper] DRY RUN (%s) would target %zu room(s)\n",
+                    timeStr().c_str(), closeModeLabel(mode), targets.size());
         std::fflush(stdout);
-        return (int)targets.size();
+        out.closedCnt = (int)targets.size();
+        return out;
     }
     if (targets.empty()) {
-        std::printf("%s [keeper] %s: 0 rooms live\n",
-                    timeStr().c_str(), includeOtherOwners ? "close_all" : "close_owned");
+        std::printf("%s [keeper] %s: 0 matching rooms live\n", timeStr().c_str(), closeModeLabel(mode));
         std::fflush(stdout);
-        return 0;
+        return out;
     }
     std::vector<std::pair<TargetRoom, std::future<json>>> cfuts;
     for (const auto& t : targets) {
@@ -1216,13 +1270,14 @@ int closeCloudRooms(const std::vector<std::pair<std::string, std::string>>& mapL
             return closeCloudRoom(t.rid, t.wid);
         })});
     }
-    int closed = 0;
-    int kicked = 0;
+    bool doKick = (mode == CloseMode::OTHER_ONLY || mode == CloseMode::ALL_ROOMS);
     std::unordered_set<int64_t> kickedUins;
     for (auto& [t, f] : cfuts) {
         json r = f.get();
-        if (r.value("ok", false) || r.value("already_closed", false)) ++closed;
-        if (includeOtherOwners) {
+        bool cOk = r.value("ok", false) || r.value("already_closed", false);
+        if (cOk) ++out.closedCnt;
+        int roomKicked = 0;
+        if (doKick) {
             std::vector<int64_t> kickList;
             for (const auto& us : t.uins) {
                 if (isAllDigits(us)) {
@@ -1241,15 +1296,18 @@ int closeCloudRooms(const std::vector<std::pair<std::string, std::string>>& mapL
                 }
             }
             for (size_t i = 0; i < std::min<size_t>(kickList.size(), 6); ++i) {
-                if (kickCrashUin(kickList[i], auth.uin)) ++kicked;
+                if (kickCrashUin(kickList[i], auth.uin)) {
+                    ++roomKicked;
+                    ++out.kickedCnt;
+                }
             }
         }
+        out.items.push_back({t.rid, t.wid, t.mname, t.owner, cOk, roomKicked});
     }
     std::printf("%s [keeper] %s: closed %d/%zu room(s), kicked %d non-owned UIN(s)\n",
-                timeStr().c_str(), includeOtherOwners ? "close_all" : "close_owned",
-                closed, targets.size(), kicked);
+                timeStr().c_str(), closeModeLabel(mode), out.closedCnt, targets.size(), out.kickedCnt);
     std::fflush(stdout);
-    return closed;
+    return out;
 }
 
 std::vector<std::pair<std::string, std::string>> resolvePresetMaps(const std::string& preset) {
@@ -1336,6 +1394,402 @@ void runHealthServer(int port, std::atomic<bool>& stopFlag) {
     closeSock(srv);
 }
 
+// ---------------------------------------------------------------------------
+// Cross-platform Discord Gateway v10 + REST Bot (headless, optional DISCORD_TOKEN)
+// ---------------------------------------------------------------------------
+std::atomic<bool> gHoldEnabled{true};
+std::atomic<int> gHoldTarget{30};
+std::string gHoldPreset = "all_4";
+std::mutex gHoldMtx;
+std::set<std::string> gRuntimeSpawnedIds;
+
+#ifdef _WIN32
+struct DiscordWsConn {
+    HINTERNET hSession = nullptr;
+    HINTERNET hConnect = nullptr;
+    HINTERNET hWs = nullptr;
+    std::mutex sendMtx;
+
+    bool connect(const std::string& host, const std::string& path) {
+        hSession = WinHttpOpen(L"DiscordBot (cloud_keeper, 1.0)", WINHTTP_ACCESS_TYPE_NO_PROXY,
+                               WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+        if (!hSession) return false;
+        WinHttpSetTimeouts(hSession, 15000, 15000, 15000, 120000);
+        hConnect = WinHttpConnect(hSession, toWide(host).c_str(), INTERNET_DEFAULT_HTTPS_PORT, 0);
+        if (!hConnect) { close(); return false; }
+        HINTERNET hReq = WinHttpOpenRequest(hConnect, L"GET", toWide(path).c_str(), nullptr,
+                                            WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE);
+        if (!hReq) { close(); return false; }
+#ifdef _MSC_VER
+#pragma warning(push)
+#pragma warning(disable: 4996)
+#endif
+        BOOL ok = WinHttpSetOption(hReq, WINHTTP_OPTION_UPGRADE_TO_WEB_SOCKET, nullptr, 0);
+#ifdef _MSC_VER
+#pragma warning(pop)
+#endif
+        if (!ok || !WinHttpSendRequest(hReq, WINHTTP_NO_ADDITIONAL_HEADERS, 0, nullptr, 0, 0, 0)
+            || !WinHttpReceiveResponse(hReq, nullptr)) {
+            WinHttpCloseHandle(hReq);
+            close();
+            return false;
+        }
+        hWs = WinHttpWebSocketCompleteUpgrade(hReq, 0);
+        WinHttpCloseHandle(hReq);
+        if (!hWs) { close(); return false; }
+        return true;
+    }
+
+    bool sendText(const std::string& s) {
+        std::lock_guard<std::mutex> lk(sendMtx);
+        if (!hWs) return false;
+        return WinHttpWebSocketSend(hWs, WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE,
+                                    const_cast<char*>(s.data()), (DWORD)s.size()) == NO_ERROR;
+    }
+
+    bool recvText(std::string& out) {
+        out.clear();
+        char chunk[65536];
+        while (true) {
+            DWORD rd = 0;
+            WINHTTP_WEB_SOCKET_BUFFER_TYPE bt{};
+            if (WinHttpWebSocketReceive(hWs, chunk, sizeof(chunk), &rd, &bt) != NO_ERROR) return false;
+            if (bt == WINHTTP_WEB_SOCKET_CLOSE_BUFFER_TYPE) return false;
+            out.append(chunk, rd);
+            if (bt != WINHTTP_WEB_SOCKET_UTF8_FRAGMENT_BUFFER_TYPE && bt != WINHTTP_WEB_SOCKET_BINARY_FRAGMENT_BUFFER_TYPE) {
+                return true;
+            }
+        }
+    }
+
+    void close() {
+        std::lock_guard<std::mutex> lk(sendMtx);
+        if (hWs) { WinHttpCloseHandle(hWs); hWs = nullptr; }
+        if (hConnect) { WinHttpCloseHandle(hConnect); hConnect = nullptr; }
+        if (hSession) { WinHttpCloseHandle(hSession); hSession = nullptr; }
+    }
+};
+#else
+struct DiscordWsConn {
+    SockType sock = BAD_SOCK;
+    SSL_CTX* ctx = nullptr;
+    SSL* ssl = nullptr;
+    std::vector<uint8_t> extra;
+    std::mutex sendMtx;
+
+    bool sslReadExact(uint8_t* dst, size_t n) {
+        size_t got = 0;
+        if (!extra.empty()) {
+            size_t take = std::min(n, extra.size());
+            std::memcpy(dst, extra.data(), take);
+            extra.erase(extra.begin(), extra.begin() + (ptrdiff_t)take);
+            got += take;
+        }
+        while (got < n) {
+            int r = SSL_read(ssl, dst + got, (int)(n - got));
+            if (r <= 0) return false;
+            got += (size_t)r;
+        }
+        return true;
+    }
+
+    bool sslWriteAll(const void* data, size_t len) {
+        const uint8_t* p = static_cast<const uint8_t*>(data);
+        size_t sent = 0;
+        while (sent < len) {
+            int r = SSL_write(ssl, p + sent, (int)(len - sent));
+            if (r <= 0) return false;
+            sent += (size_t)r;
+        }
+        return true;
+    }
+
+    bool sendFrame(uint8_t opcode, const uint8_t* payload, size_t len) {
+        std::lock_guard<std::mutex> lk(sendMtx);
+        if (!ssl) return false;
+        uint8_t mask[4];
+        randomBytes(mask, 4);
+        std::vector<uint8_t> frame;
+        frame.reserve(14 + len);
+        frame.push_back((uint8_t)(0x80 | (opcode & 0x0F)));
+        if (len < 126) frame.push_back((uint8_t)(0x80 | len));
+        else if (len < 65536) { frame.push_back(0x80 | 126); frame.push_back((uint8_t)(len >> 8)); frame.push_back((uint8_t)len); }
+        else {
+            frame.push_back(0x80 | 127);
+            uint64_t n64 = len;
+            for (int i = 7; i >= 0; --i) frame.push_back((uint8_t)((n64 >> (i * 8)) & 0xFF));
+        }
+        frame.insert(frame.end(), mask, mask + 4);
+        for (size_t i = 0; i < len; ++i) frame.push_back(payload[i] ^ mask[i & 3]);
+        return sslWriteAll(frame.data(), frame.size());
+    }
+
+    bool connect(const std::string& host, const std::string& path) {
+        addrinfo hints{};
+        hints.ai_family = AF_INET;
+        hints.ai_socktype = SOCK_STREAM;
+        addrinfo* res = nullptr;
+        if (getaddrinfo(host.c_str(), "443", &hints, &res) != 0 || !res) return false;
+        sock = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
+        if (sock == BAD_SOCK) { freeaddrinfo(res); return false; }
+        setSockTimeout(sock, 120000);
+        if (::connect(sock, res->ai_addr, (int)res->ai_addrlen) != 0) {
+            freeaddrinfo(res);
+            close();
+            return false;
+        }
+        freeaddrinfo(res);
+        ctx = SSL_CTX_new(TLS_client_method());
+        if (!ctx) { close(); return false; }
+        ssl = SSL_new(ctx);
+        SSL_set_tlsext_host_name(ssl, host.c_str());
+        SSL_set_fd(ssl, sock);
+        if (SSL_connect(ssl) <= 0) { close(); return false; }
+
+        uint8_t keyRaw[16];
+        randomBytes(keyRaw, 16);
+        std::string req =
+            "GET " + path + " HTTP/1.1\r\n"
+            "Host: " + host + "\r\n"
+            "Upgrade: websocket\r\n"
+            "Connection: Upgrade\r\n"
+            "Sec-WebSocket-Key: " + base64Encode(keyRaw, 16) + "\r\n"
+            "Sec-WebSocket-Version: 13\r\n\r\n";
+        if (!sslWriteAll(req.data(), req.size())) { close(); return false; }
+
+        std::string hdr;
+        char buf[2048];
+        while (hdr.find("\r\n\r\n") == std::string::npos) {
+            int r = SSL_read(ssl, buf, sizeof(buf));
+            if (r <= 0) { close(); return false; }
+            hdr.append(buf, (size_t)r);
+            if (hdr.size() > 16384) { close(); return false; }
+        }
+        size_t endHdr = hdr.find("\r\n\r\n");
+        if (hdr.substr(0, hdr.find("\r\n")).find("101") == std::string::npos) { close(); return false; }
+        if (endHdr + 4 < hdr.size()) extra.assign(hdr.begin() + (ptrdiff_t)(endHdr + 4), hdr.end());
+        return true;
+    }
+
+    bool sendText(const std::string& s) {
+        return sendFrame(1, reinterpret_cast<const uint8_t*>(s.data()), s.size());
+    }
+
+    bool recvText(std::string& out) {
+        out.clear();
+        while (true) {
+            uint8_t fhdr[2]{};
+            if (!sslReadExact(fhdr, 2)) return false;
+            bool fin = (fhdr[0] & 0x80) != 0;
+            uint8_t op = fhdr[0] & 0x0F;
+            uint64_t flen = fhdr[1] & 0x7F;
+            if (flen == 126) {
+                uint8_t ext[2]{};
+                if (!sslReadExact(ext, 2)) return false;
+                flen = ((uint64_t)ext[0] << 8) | ext[1];
+            } else if (flen == 127) {
+                uint8_t ext[8]{};
+                if (!sslReadExact(ext, 8)) return false;
+                flen = 0;
+                for (int i = 0; i < 8; ++i) flen = (flen << 8) | ext[i];
+            }
+            uint8_t fmask[4]{};
+            bool masked = (fhdr[1] & 0x80) != 0;
+            if (masked && !sslReadExact(fmask, 4)) return false;
+            if (flen > 8388608ULL) return false;
+            std::vector<uint8_t> data((size_t)flen);
+            if (flen > 0 && !sslReadExact(data.data(), (size_t)flen)) return false;
+            if (masked) for (size_t i = 0; i < data.size(); ++i) data[i] ^= fmask[i & 3];
+            if (op == 8) return false;
+            if (op == 9) { sendFrame(10, data.data(), data.size()); continue; }
+            if (op == 10) continue;
+            out.append(reinterpret_cast<const char*>(data.data()), data.size());
+            if (fin) return true;
+        }
+    }
+
+    void close() {
+        std::lock_guard<std::mutex> lk(sendMtx);
+        if (ssl) { SSL_shutdown(ssl); SSL_free(ssl); ssl = nullptr; }
+        if (ctx) { SSL_CTX_free(ctx); ctx = nullptr; }
+        if (sock != BAD_SOCK) { closeSock(sock); sock = BAD_SOCK; }
+        extra.clear();
+    }
+};
+#endif
+
+json discordRest(const std::string& token, const std::string& method, const std::string& path, const json& body = json()) {
+    std::string url = "https://discord.com/api/v10" + path;
+    std::string bStr = body.is_null() ? "" : body.dump(-1, ' ', false, json::error_handler_t::replace);
+    std::vector<std::pair<std::string, std::string>> hdrs = {
+        {"Authorization", "Bot " + token},
+        {"User-Agent", "DiscordBot (cloud_keeper, 1.0)"}
+    };
+    if (!body.is_null()) hdrs.push_back({"Content-Type", "application/json"});
+    HttpResp hr = httpReq(method, url, bStr, hdrs, 10000);
+    if (hr.body.empty()) return json{{"_status", hr.status}};
+    try { return json::parse(hr.body); } catch (...) { return json{{"_status", hr.status}}; }
+}
+
+void discordReply(const std::string& token, const std::string& chId, const std::string& msgId, const std::string& text) {
+    json payload = {{"content", text.substr(0, 1950)}};
+    if (!msgId.empty()) payload["message_reference"] = {{"message_id", msgId}, {"fail_if_not_exists", false}};
+    discordRest(token, "POST", "/channels/" + chId + "/messages", payload);
+}
+
+void handleDiscordCommand(const std::string& token, const json& msg) {
+    if (msg.contains("author") && msg["author"].is_object() && msg["author"].value("bot", false)) return;
+    std::string content = jstr(msg, "content");
+    if (content.empty()) return;
+    char pfx = content[0];
+    if (pfx != '?' && pfx != '!' && pfx != '.') return;
+    std::string body = trim(content.substr(1));
+    auto parts = splitWords(body);
+    if (parts.empty()) return;
+    std::string cmd = toLowerAscii(parts[0]);
+    std::string chId = jstr(msg, "channel_id");
+    std::string msgId = jstr(msg, "id");
+    if (chId.empty()) return;
+    auto argAt = [&](size_t idx, const std::string& def = "") -> std::string {
+        return (idx < parts.size()) ? parts[idx] : def;
+    };
+
+    if (cmd == "dongkhac" || cmd == "dongcloudkhac" || cmd == "dckhac" || cmd == "kickcloud" || cmd == "clearcloud") {
+        std::string pkey;
+        { std::lock_guard<std::mutex> lk(gHoldMtx); pkey = !argAt(1).empty() ? argAt(1) : gHoldPreset; }
+        auto mlist = resolvePresetMaps(pkey);
+        std::set<std::string> ownIds;
+        { std::lock_guard<std::mutex> lk(gHoldMtx); ownIds = gRuntimeSpawnedIds; }
+        discordRest(token, "POST", "/channels/" + chId + "/typing", json::object());
+        CloseBatchResult res = closeCloudRoomsDetailed(mlist, CloseMode::OTHER_ONLY, false, ownIds);
+        if (res.items.empty()) {
+            discordReply(token, chId, msgId, "Khong co phong Cloud nao cua nguoi khac tren `" + pkey + "` (giu nguyen phong minh).");
+            return;
+        }
+        int hit = 0;
+        std::string lines;
+        for (size_t i = 0; i < res.items.size(); ++i) {
+            const auto& it = res.items[i];
+            if (it.closedApi || it.kicked > 0) ++hit;
+            if (i < 15) {
+                lines += "\n- `" + it.rid + "` (" + it.mname + ", chu `" + it.owner + "`): kick `" + std::to_string(it.kicked) + "` nguoi";
+            }
+        }
+        if (res.items.size() > 15) lines += "\n... (+" + std::to_string(res.items.size() - 15) + " phong khac)";
+        discordReply(token, chId, msgId, "**[Cloud GitHub] Dong Phong Nguoi Khac (`" + std::to_string(hit) + "/" + std::to_string(res.items.size()) + "` phong, kick `" + std::to_string(res.kickedCnt) + "` UIN, giu nguyen phong minh):**" + lines);
+        return;
+    }
+
+    if (cmd == "dongcloud" || cmd == "tatcloud" || cmd == "dc" || cmd == "closecloud") {
+        std::string a1 = toLowerAscii(argAt(1));
+        bool incAll = (a1 == "all" || a1 == "tatca" || a1 == "full" || a1 == "*");
+        std::string pkey;
+        { std::lock_guard<std::mutex> lk(gHoldMtx); pkey = (!a1.empty() && !incAll) ? argAt(1) : gHoldPreset; }
+        gHoldEnabled.store(false);
+        auto mlist = resolvePresetMaps(pkey);
+        std::set<std::string> ownIds;
+        { std::lock_guard<std::mutex> lk(gHoldMtx); ownIds = gRuntimeSpawnedIds; }
+        discordRest(token, "POST", "/channels/" + chId + "/typing", json::object());
+        CloseBatchResult res = closeCloudRoomsDetailed(mlist, incAll ? CloseMode::ALL_ROOMS : CloseMode::OWNED_ONLY, false, ownIds);
+        discordReply(token, chId, msgId, "**[Cloud GitHub] Da TAT treo & dong `" + std::to_string(res.closedCnt) + "` phong, kick `" + std::to_string(res.kickedCnt) + "` UIN (`" + pkey + "`).**");
+        return;
+    }
+
+    if (cmd == "treocloud" || cmd == "tc" || cmd == "holdcloud" || cmd == "mocloud" || cmd == "mc") {
+        int qty = isAllDigits(argAt(1)) ? std::stoi(argAt(1)) : gHoldTarget.load();
+        std::string pkey = argAt(2);
+        {
+            std::lock_guard<std::mutex> lk(gHoldMtx);
+            if (!pkey.empty()) gHoldPreset = pkey;
+            pkey = gHoldPreset;
+        }
+        gHoldTarget.store(std::max(1, qty));
+        gHoldEnabled.store(true);
+        discordReply(token, chId, msgId, "**[Cloud GitHub] Da BAT treo `" + std::to_string(gHoldTarget.load()) + "` phong/map tren `" + pkey + "`.**");
+        return;
+    }
+
+    if (cmd == "cloudstatus" || cmd == "ghstatus" || cmd == "trangthaicloud") {
+        std::string snap;
+        {
+            std::lock_guard<std::mutex> lk(gStatusMtx);
+            snap = gLatestStatus.dump(2);
+        }
+        discordReply(token, chId, msgId, "```json\n" + snap.substr(0, 1850) + "\n```");
+        return;
+    }
+}
+
+void runDiscordBotLoop(const std::string& token, std::atomic<bool>& stopFlag) {
+    if (token.empty()) return;
+    std::printf("%s [discord] Starting headless Discord Gateway listener...\n", timeStr().c_str());
+    std::fflush(stdout);
+    std::string sessionId;
+    int64_t lastSeq = -1;
+    while (!stopFlag.load()) {
+        DiscordWsConn ws;
+        if (!ws.connect("gateway.discord.gg", "/?v=10&encoding=json")) {
+            sleepMs(4000);
+            continue;
+        }
+        std::atomic<bool> alive{true};
+        std::atomic<int> hbMs{41250};
+        std::thread hbThread;
+        std::string raw;
+        while (!stopFlag.load() && alive.load() && ws.recvText(raw)) {
+            json pkt;
+            try { pkt = json::parse(raw); } catch (...) { continue; }
+            if (!pkt.is_object()) continue;
+            if (pkt.contains("s") && pkt["s"].is_number_integer()) lastSeq = pkt["s"].get<int64_t>();
+            int op = (int)jint(pkt, "op", -1);
+            const json& d = pkt.contains("d") ? pkt["d"] : json();
+            if (op == 10 && d.is_object()) {
+                hbMs.store(std::max(5000, (int)jint(d, "heartbeat_interval", 41250)));
+                hbThread = std::thread([&ws, &alive, &stopFlag, &hbMs, &lastSeq]() {
+                    int waited = 0;
+                    while (!stopFlag.load() && alive.load()) {
+                        sleepMs(250);
+                        waited += 250;
+                        if (waited >= hbMs.load()) {
+                            waited = 0;
+                            json seqV = (lastSeq >= 0) ? json(lastSeq) : json(nullptr);
+                            if (!ws.sendText(json{{"op", 1}, {"d", seqV}}.dump())) break;
+                        }
+                    }
+                });
+                if (!sessionId.empty() && lastSeq >= 0) {
+                    ws.sendText(json{{"op", 6}, {"d", {{"token", token}, {"session_id", sessionId}, {"seq", lastSeq}}}}.dump());
+                } else {
+                    ws.sendText(json{{"op", 2}, {"d", {
+                        {"token", token},
+                        {"intents", 37377},
+                        {"properties", {{"os", "linux"}, {"browser", "cloud_keeper"}, {"device", "cloud_keeper"}}}
+                    }}}.dump());
+                }
+            } else if (op == 1) {
+                json seqV = (lastSeq >= 0) ? json(lastSeq) : json(nullptr);
+                ws.sendText(json{{"op", 1}, {"d", seqV}}.dump());
+            } else if (op == 7 || op == 9) {
+                if (op == 9) { sessionId.clear(); lastSeq = -1; }
+                break;
+            } else if (op == 0) {
+                std::string t = jstr(pkt, "t");
+                if (t == "READY" && d.is_object()) {
+                    sessionId = jstr(d, "session_id");
+                    std::printf("%s [discord] Gateway READY (headless commands active: ?dongkhac, ?dongcloud, ?treocloud, ?cloudstatus)\n", timeStr().c_str());
+                    std::fflush(stdout);
+                } else if (t == "MESSAGE_CREATE" && d.is_object()) {
+                    std::thread([token, d]() { handleDiscordCommand(token, d); }).detach();
+                }
+            }
+        }
+        alive.store(false);
+        ws.close();
+        if (hbThread.joinable()) hbThread.join();
+        if (!stopFlag.load()) sleepMs(3000);
+    }
+}
+
 } // namespace
 } // namespace keeper_cloud
 
@@ -1351,28 +1805,40 @@ int main(int argc, char* argv[]) {
     bool runOnce = (envStr("MW_KEEPER_ONCE") == "1");
     bool dryRun = (envStr("MW_KEEPER_DRY") == "1");
     std::string action = toLowerAscii(trim(envStr("MW_ACTION", "keep")));
-    bool closeOwnedOnly = (action == "close_owned" || action == "close" || envStr("MW_CLOSE_OWNED") == "1");
-    bool closeAll = (action == "close_all" || action == "close_other" || action == "close_others" || action == "all");
+    CloseMode closeMode = CloseMode::OWNED_ONLY;
+    bool runCloseOnly = false;
+    if (action == "close_owned" || action == "close" || envStr("MW_CLOSE_OWNED") == "1") {
+        runCloseOnly = true;
+        closeMode = CloseMode::OWNED_ONLY;
+    } else if (action == "close_other" || action == "close_others" || action == "other") {
+        runCloseOnly = true;
+        closeMode = CloseMode::OTHER_ONLY;
+    } else if (action == "close_all" || action == "all") {
+        runCloseOnly = true;
+        closeMode = CloseMode::ALL_ROOMS;
+    }
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "--once") runOnce = true;
         else if (a == "--dry") dryRun = true;
-        else if (a == "--close-owned") closeOwnedOnly = true;
-        else if (a == "--close-all") closeAll = true;
+        else if (a == "--close-owned") { runCloseOnly = true; closeMode = CloseMode::OWNED_ONLY; }
+        else if (a == "--close-other") { runCloseOnly = true; closeMode = CloseMode::OTHER_ONLY; }
+        else if (a == "--close-all") { runCloseOnly = true; closeMode = CloseMode::ALL_ROOMS; }
     }
 
     int targetPerMap = std::max(1, envInt("MW_TARGET_PER_MAP", 30));
     int maxPlayer = std::max(1, std::min(envInt("MW_MAX_PLAYER", 6), 40));
     std::string presetKey = envStr("MW_PRESET_KEY", "all_4");
     std::string password = envStr("MW_PASSWORD", "");
+    std::string discordToken = trim(envStr("DISCORD_TOKEN"));
     int runSeconds = envInt("MW_RUN_SECONDS", 0);
     int httpPort = envInt("PORT", envInt("MW_HTTP_PORT", 0));
 
     loadPoolAccounts();
     auto mapList = resolvePresetMaps(presetKey);
 
-    if (closeOwnedOnly || closeAll) {
-        closeCloudRooms(mapList, closeAll, dryRun);
+    if (runCloseOnly) {
+        closeCloudRoomsDetailed(mapList, closeMode, dryRun);
         cpCloseUnlocked();
 #ifndef _WIN32
         curl_global_cleanup();
@@ -1380,10 +1846,17 @@ int main(int argc, char* argv[]) {
         return 0;
     }
 
+    gHoldTarget.store(targetPerMap);
+    { std::lock_guard<std::mutex> lk(gHoldMtx); gHoldPreset = presetKey; }
+
     std::atomic<bool> stopFlag{false};
     std::thread httpThread;
     if (httpPort > 0 && !runOnce) {
         httpThread = std::thread([httpPort, &stopFlag]() { runHealthServer(httpPort, stopFlag); });
+    }
+    std::thread discordThread;
+    if (!discordToken.empty() && !runOnce) {
+        discordThread = std::thread([discordToken, &stopFlag]() { runDiscordBotLoop(discordToken, stopFlag); });
     }
 
     double startTs = nowSec();
@@ -1396,7 +1869,8 @@ int main(int argc, char* argv[]) {
     std::fflush(stdout);
 
     while (true) {
-        double tickStart = nowSec();
+        double now = nowSec();
+        double tickStart = now;
         if (runSeconds > 0 && (tickStart - startTs >= (double)runSeconds)) {
             std::printf("%s [keeper] Reached MW_RUN_SECONDS=%d limit, exiting cleanly for workflow chaining.\n",
                         timeStr().c_str(), runSeconds);
@@ -1412,8 +1886,24 @@ int main(int argc, char* argv[]) {
             continue;
         }
 
+        int curTarget = gHoldTarget.load();
+        std::string curPreset;
+        { std::lock_guard<std::mutex> lk(gHoldMtx); curPreset = gHoldPreset; }
+        auto curMapList = resolvePresetMaps(curPreset);
+
+        if (!gHoldEnabled.load()) {
+            if (now - lastHeartbeat >= 60.0) {
+                lastHeartbeat = now;
+                std::printf("%s [keeper] paused via Discord (?treocloud to resume)\n", timeStr().c_str());
+                std::fflush(stdout);
+            }
+            if (runOnce) break;
+            sleepMs((int)(CONFIG::SYNC_INTERVAL_SEC * 1000.0));
+            continue;
+        }
+
         std::vector<std::future<std::pair<std::string, std::vector<json>>>> listFuts;
-        for (const auto& [wid, _mname] : mapList) {
+        for (const auto& [wid, _mname] : curMapList) {
             listFuts.push_back(std::async(std::launch::async, [wid]() {
                 return std::make_pair(wid, listMapRooms(wid));
             }));
@@ -1424,7 +1914,6 @@ int main(int argc, char* argv[]) {
             liveByMap[wid] = std::move(rms);
         }
 
-        double now = nowSec();
         for (auto it = pending.begin(); it != pending.end(); ) {
             if (now - it->second.second > CONFIG::PENDING_MAX_TTL_SEC) it = pending.erase(it);
             else ++it;
@@ -1434,7 +1923,7 @@ int main(int argc, char* argv[]) {
         json mapsSnap = json::object();
         std::string summaryLine;
 
-        for (const auto& [wid, mname] : mapList) {
+        for (const auto& [wid, mname] : curMapList) {
             const auto& rooms = liveByMap[wid];
             std::set<std::string> myLiveIds;
             for (const auto& rm : rooms) {
@@ -1451,14 +1940,14 @@ int main(int argc, char* argv[]) {
                 }
             }
             int effective = (int)myLiveIds.size() + recentPending;
-            int ensureTarget = targetPerMap + CONFIG::TARGET_BUFFER;
+            int ensureTarget = curTarget + CONFIG::TARGET_BUFFER;
             int createN = std::min(std::max(0, ensureTarget - effective), CONFIG::MAX_ENSURE_PER_MAP);
             for (int i = 0; i < createN && (int)createJobs.size() < CONFIG::MAX_CREATES_PER_TICK; ++i) {
                 createJobs.push_back({wid, mname});
             }
-            mapsSnap[wid] = {{"map_name", mname}, {"live_total", rooms.size()}, {"mine", myLiveIds.size()}, {"creating", createN}, {"target", targetPerMap}};
+            mapsSnap[wid] = {{"map_name", mname}, {"live_total", rooms.size()}, {"mine", myLiveIds.size()}, {"creating", createN}, {"target", curTarget}};
             if (!summaryLine.empty()) summaryLine += " | ";
-            summaryLine += wid.substr(0, 6) + ":" + std::to_string(myLiveIds.size()) + "/" + std::to_string(targetPerMap);
+            summaryLine += wid.substr(0, 6) + ":" + std::to_string(myLiveIds.size()) + "/" + std::to_string(curTarget);
         }
 
         int openedNow = 0;
@@ -1477,6 +1966,7 @@ int main(int argc, char* argv[]) {
                 if (cr.value("ok", false)) {
                     std::string rid = jstr(cr, "room_id");
                     pending[rid] = {wid, nowSec()};
+                    { std::lock_guard<std::mutex> lk(gHoldMtx); gRuntimeSpawnedIds.insert(rid); }
                     ++openedNow;
                     ++totalSpawned;
                 }
@@ -1503,10 +1993,13 @@ int main(int argc, char* argv[]) {
 
         if (runOnce) break;
         sleepMs((int)(CONFIG::SYNC_INTERVAL_SEC * 1000.0));
+        now = nowSec();
     }
 
     stopFlag.store(true);
+    if (discordThread.joinable()) discordThread.join();
     if (httpThread.joinable()) httpThread.join();
+    cpCloseUnlocked();
 #ifndef _WIN32
     curl_global_cleanup();
 #endif
