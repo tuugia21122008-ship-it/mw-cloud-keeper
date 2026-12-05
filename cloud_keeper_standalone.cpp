@@ -1883,23 +1883,16 @@ std::string replaceAllStr(std::string s, const std::string& from, const std::str
 
 std::string formatTsLocal(int64_t ts) {
     if (ts <= 0) return "-";
-    std::time_t tt = (std::time_t)ts;
+    std::time_t tt = (std::time_t)(ts + 7 * 3600);
     std::tm tmv{};
 #ifdef _WIN32
-    localtime_s(&tmv, &tt);
+    gmtime_s(&tmv, &tt);
 #else
-    localtime_r(&tt, &tmv);
+    gmtime_r(&tt, &tmv);
 #endif
     char buf[32]{};
     std::strftime(buf, sizeof(buf), "%Y-%m-%d %H:%M:%S", &tmv);
     return buf;
-}
-
-std::string intToIpv4Str(int64_t val) {
-    if (val <= 0) return "-";
-    uint32_t ip = (uint32_t)val;
-    return std::to_string((ip >> 24) & 0xFF) + "." + std::to_string((ip >> 16) & 0xFF)
-         + "." + std::to_string((ip >> 8) & 0xFF) + "." + std::to_string(ip & 0xFF);
 }
 
 json shequProfileGet(const std::string& actAndParams) {
@@ -1947,7 +1940,6 @@ json buildFullProfileEmbed(int64_t targetUin) {
     if (base.empty() && fi.is_object() && fi.contains("baseinfo") && fi["baseinfo"].is_object()) {
         base = fi["baseinfo"];
     }
-    json extra = (base.contains("extra") && base["extra"].is_object()) ? base["extra"] : json::object();
     json ri = json::object();
     if (p.contains("RoleInfo") && p["RoleInfo"].is_object()) ri = p["RoleInfo"];
     else if (base.contains("RoleInfo") && base["RoleInfo"].is_object()) ri = base["RoleInfo"];
@@ -1988,16 +1980,22 @@ json buildFullProfileEmbed(int64_t targetUin) {
     size_t skinsCount = (ri.contains("AvatarSkin") && ri["AvatarSkin"].is_array()) ? ri["AvatarSkin"].size() : 0;
     bool miniShow = (jint(permObj, "display", 0) == 2);
 
+    std::string genderStr = "-";
+    if (p.contains("gender") && p["gender"].is_number_integer()) {
+        int g = p["gender"].get<int>();
+        genderStr = (g == 1) ? "Nam" : ((g == 2) ? "Nu" : "Khac");
+    }
+    std::string countryStr = valOr(p, "country");
+
     std::string desc;
     desc += "**UID:** `" + uStr + "` | **Trang thai:** **" + roomLine + "**\n";
-    desc += "**He dieu hanh:** " + valOr(extra, "DeviceSystem") + " (Model: " + valOr(extra, "DeviceModel") + ")\n";
-    desc += "**Mini Coin / Bean / Tong nap:** `" + valOr(base, "minicoin") + "` / `" + valOr(base, "minibean") + "` / `" + valOr(base, "MiniCoinTotal") + "`\n";
-    desc += "**Tree Level:** " + valOr(base, "level") + " | **Creator Level:** " + clvStr + "\n";
-    desc += "**Developer:** " + valOr(base, "isdeveloper") + " | **Khoa acc:** " + valOr(base, "isfreeze") + "\n";
-    desc += "**Tong luot tai:** " + valOr(p, "all_download_count") + " | **Ban be / Theo doi:** " + valOr(relObj, "friend_eachother") + " / " + valOr(relObj, "friend_beattention") + "\n";
+    desc += "**Quoc gia:** " + countryStr + " | **Gioi tinh:** " + genderStr + "\n";
+    desc += "**Model / SkinID:** `" + valOr(ri, "Model") + "` / `" + valOr(ri, "SkinID") + "` | **CltVer / ApiID:** `" + valOr(base, "CltVersion") + "` / `" + valOr(base, "ApiID") + "`\n";
+    desc += "**Creator Level:** " + clvStr + " | **Tong luot tai:** " + valOr(p, "all_download_count") + "\n";
+    desc += "**Ban be / Theo doi:** " + valOr(relObj, "friend_eachother") + " / " + valOr(relObj, "friend_beattention") + "\n";
     desc += "**Tam trang:** " + mood + "\n";
     desc += "**So skin avatar:** " + std::to_string(skinsCount) + " | **Mini Show:** " + (miniShow ? "Hien" : "An") + "\n";
-    desc += "**Dang nhap cuoi:** `" + formatTsLocal(jint(base, "LastLoginTime", 0)) + "` | **IP:** `" + intToIpv4Str(jint(base, "LastLoginIP", 0)) + "`";
+    desc += "**Dang nhap cuoi (VN):** `" + formatTsLocal(jint(base, "LastLoginTime", 0)) + "`";
 
     json emb = {
         {"title", "[Cloud GitHub] " + (nick.empty() ? ("UID " + uStr) : nick)},
