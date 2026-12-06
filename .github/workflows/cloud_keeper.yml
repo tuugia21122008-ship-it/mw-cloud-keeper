@@ -14,13 +14,11 @@ on:
           - close_owned
           - close_all
       target_per_map:
-        description: "Rooms to hold per map"
+        description: "Rooms to hold per map (leave empty to use vars.MW_TARGET_PER_MAP)"
         required: false
-        default: "30"
       preset_key:
-        description: "Map preset (all_4, both_main, hat_main, chat_main, chat_old, hat_vnew)"
+        description: "Map preset (leave empty to use vars.MW_PRESET_KEY)"
         required: false
-        default: "all_4"
   schedule:
     # Safety watchdog every 30m in case a self-chained run was skipped.
     - cron: "*/30 * * * *"
@@ -44,8 +42,9 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
         run: |
-          ACTIVE=$(gh run list --workflow=cloud_keeper.yml --status=in_progress --json databaseId --jq "[.[] | select(.databaseId != ${{ github.run_id }})] | length")
-          if [ "$ACTIVE" -gt 0 ]; then
+          ACTIVE=$(gh run list --workflow=cloud_keeper.yml --status=in_progress --json databaseId --jq "[.[] | select(.databaseId != ${{ github.run_id }})] | length" 2>/dev/null || echo 0)
+          ACTIVE="${ACTIVE:-0}"
+          if [ "$ACTIVE" -gt 0 ] 2>/dev/null; then
             echo "skip=true" >> "$GITHUB_OUTPUT"
             echo "Another Cloud Keeper run is already active; exiting watchdog check."
           else
@@ -74,7 +73,7 @@ jobs:
           DISCORD_TOKEN: ${{ secrets.DISCORD_TOKEN || '' }}
           MW_SELF_UIN: ${{ vars.MW_SELF_UIN || '1320892358' }}
           MW_ACTION: ${{ inputs.action || 'keep' }}
-          MW_TARGET_PER_MAP: ${{ inputs.target_per_map || vars.MW_TARGET_PER_MAP || '30' }}
+          MW_TARGET_PER_MAP: ${{ inputs.target_per_map || vars.MW_TARGET_PER_MAP || '10' }}
           MW_PRESET_KEY: ${{ inputs.preset_key || vars.MW_PRESET_KEY || 'all_4' }}
           MW_MAX_PLAYER: ${{ vars.MW_MAX_PLAYER || '6' }}
           MW_PASSWORD: ${{ secrets.MW_PASSWORD || '' }}
