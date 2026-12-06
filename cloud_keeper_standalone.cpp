@@ -1,5 +1,5 @@
 // Standalone cross-platform MiniWorld Cloud Room Keeper (Linux / Docker / GitHub Actions / Termux / Windows).
-// Runs 100% headlessly using pool accounts (MW_BOT_POOL_JSON or mw_bot_pool.json) with zero game client.
+// Runs 100% headlessly pinned strictly to Account #1 in MW_BOT_POOL_JSON / mw_bot_pool.json with zero game client.
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -23,6 +23,7 @@ inline void closeSock(SockType s) { if (s != BAD_SOCK) closesocket(s); }
 #include <netinet/tcp.h>
 #include <openssl/err.h>
 #include <openssl/ssl.h>
+#include <sys/select.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <unistd.h>
@@ -87,6 +88,7 @@ namespace CONFIG {
     constexpr const char* CLIENT_TYPE = "pc";
     constexpr int64_t DEFAULT_MAIN_UIN = 1320892358LL;
     constexpr double AUTH_TTL_SEC = 600.0;
+    constexpr double AUTH_FORCE_MIN_AGE_SEC = 15.0;
     constexpr double SYNC_INTERVAL_SEC = 3.0;
     constexpr int TARGET_BUFFER = 4;
     constexpr int MAX_ENSURE_PER_MAP = 6;
@@ -717,33 +719,38 @@ struct AuthToken {
 
 std::mutex gAuthMtx;
 std::vector<PoolAccount> gPool;
+std::vector<PoolAccount> gAllPool;
 std::unordered_set<std::string> gOwnedUins;
-size_t gPoolIdx = 0;
+std::string gMainUinStr = "1320892358";
 AuthToken gActiveAuth;
 std::unordered_map<int64_t, AuthToken> gAuthByUin;
+double gLastMissingLogTs = 0.0;
 
 void loadPoolAccounts() {
     std::lock_guard<std::mutex> lk(gAuthMtx);
     gPool.clear();
+    gAllPool.clear();
     gOwnedUins.clear();
     int64_t mainUin = CONFIG::DEFAULT_MAIN_UIN;
     std::string envMain = trim(envStr("MW_SELF_UIN"));
     if (isAllDigits(envMain)) mainUin = std::stoll(envMain);
-    gOwnedUins.insert(std::to_string(mainUin));
+    gMainUinStr = std::to_string(mainUin);
+    gOwnedUins.insert(gMainUinStr);
 
-    json arr = json::array();
+    json raw = json::array();
     std::string envJson = trim(envStr("MW_BOT_POOL_JSON"));
     if (!envJson.empty()) {
-        try { arr = json::parse(envJson); } catch (...) {}
+        try { raw = json::parse(envJson); } catch (...) {}
     }
-    if (!arr.is_array() || arr.empty()) {
+    if ((!raw.is_array() || raw.empty()) && !raw.is_object()) {
         std::string poolFile = envStr("MW_POOL_FILE", "mw_bot_pool.json");
         std::ifstream ifs(poolFile);
         if (!ifs.is_open()) ifs.open("../mw_bot_pool.json");
         if (ifs.is_open()) {
-            try { ifs >> arr; } catch (...) {}
+            try { ifs >> raw; } catch (...) {}
         }
     }
+    json arr = raw.is_object() ? json::array({raw}) : raw;
     if (arr.is_array()) {
         for (const auto& el : arr) {
             if (!el.is_object()) continue;
@@ -751,7 +758,9 @@ void loadPoolAccounts() {
             std::string p = jstr(el, "passwd");
             std::string d = jstr(el, "dev_id");
             if (u > 1000 && !p.empty() && !d.empty()) {
-                gPool.push_back({u, p, d});
+                // Pin active Cloud holding strictly to Account #1; keep full pool only for kick-skip & cleanup.
+                if (gPool.empty()) gPool.push_back({u, p, d});
+                gAllPool.push_back({u, p, d});
                 gOwnedUins.insert(std::to_string(u));
             }
         }
@@ -796,6 +805,8 @@ bool loginAccountForS2(const PoolAccount& acc, AuthToken& outTok) {
     };
     json reg = acchmPost("auth/login", body, acc.devId, sessId);
     if (!reg.is_object() || jint(reg, "code", -1) != 0) return false;
+    if (!reg.contains("data") || !reg["data"].is_object()
+        || !reg["data"].contains("authinfo") || !reg["data"]["authinfo"].is_object()) return false;
     std::string token = jstr(reg["data"]["authinfo"], "token");
     if (token.empty()) return false;
     std::string s2, s2t;
@@ -804,62 +815,40 @@ bool loginAccountForS2(const PoolAccount& acc, AuthToken& outTok) {
     return true;
 }
 
-AuthToken ensureAuth(bool forceRotate = false) {
+AuthToken ensureAuth(bool forceRefresh = false) {
     std::lock_guard<std::mutex> lk(gAuthMtx);
     double now = nowSec();
-    if (!forceRotate && !gActiveAuth.s2.empty() && (now - gActiveAuth.ts < CONFIG::AUTH_TTL_SEC)) {
-        return gActiveAuth;
+    if (!gActiveAuth.s2.empty()) {
+        double age = now - gActiveAuth.ts;
+        if (!forceRefresh && age < CONFIG::AUTH_TTL_SEC) return gActiveAuth;
+        // Guard against parallel createCloudRoom retries hammering acchm login on Account #1.
+        if (forceRefresh && age < CONFIG::AUTH_FORCE_MIN_AGE_SEC) return gActiveAuth;
     }
-    if (!gPool.empty()) {
-        if (forceRotate) gPoolIdx = (gPoolIdx + 1) % gPool.size();
-        size_t tries = std::min<size_t>(gPool.size(), 4);
-        for (size_t i = 0; i < tries; ++i) {
-            size_t idx = (gPoolIdx + i) % gPool.size();
-            AuthToken tok;
-            if (loginAccountForS2(gPool[idx], tok)) {
-                gPoolIdx = idx;
-                gActiveAuth = tok;
-                gAuthByUin[tok.uin] = tok;
-                std::printf("%s [auth] Minted fresh s2/s2t via pool UIN %lld\n", timeStr().c_str(), (long long)tok.uin);
-                std::fflush(stdout);
-                return gActiveAuth;
-            }
+    if (gPool.empty()) {
+        if (now - gLastMissingLogTs >= 30.0) {
+            gLastMissingLogTs = now;
+            std::printf("%s [auth] ERROR: Missing Account #1 in MW_BOT_POOL_JSON / mw_bot_pool.json\n", timeStr().c_str());
+            std::fflush(stdout);
         }
+        return AuthToken{};
     }
 
-    // Fallback: register fresh headless guest account in RAM if pool is empty or rate-limited.
-    std::string devId = "WIN" + randomHex(16);
-    std::string passwd = md5Hex(randomHex(8)).substr(0, 16);
-    std::string sessId = md5Hex(devId + std::to_string((int64_t)now));
-    json body = {
-        {"mode", "fast"},
-        {"data", {{"passwd", passwd}}},
-        {"attach", {
-            {"env", CONFIG::ENV},
-            {"channel", CONFIG::CHANNEL},
-            {"app_version", CONFIG::APP_VER},
-            {"device_id", devId},
-            {"lang", CONFIG::LANG},
-            {"client_type", CONFIG::CLIENT_TYPE},
-            {"session_id", sessId}
-        }}
-    };
-    json reg = acchmPost("auth/reg", body, devId, sessId);
-    if (reg.is_object() && jint(reg, "code", -1) == 0 && reg.contains("data")) {
-        int64_t newUin = jint(reg["data"]["baseinfo"], "Uin", 0);
-        std::string token = jstr(reg["data"]["authinfo"], "token");
-        std::string s2, s2t;
-        if (newUin > 1000 && !token.empty() && fetchWsS2(newUin, token, devId, s2, s2t)) {
-            gPool.push_back({newUin, passwd, devId});
-            gOwnedUins.insert(std::to_string(newUin));
-            gActiveAuth = {newUin, s2, s2t, nowSec()};
-            gAuthByUin[newUin] = gActiveAuth;
-            std::printf("%s [auth] Auto-registered guest UIN %lld and minted s2/s2t\n", timeStr().c_str(), (long long)newUin);
+    const PoolAccount& acc1 = gPool[0];
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        if (attempt > 0) sleepMs(250);
+        AuthToken tok;
+        if (loginAccountForS2(acc1, tok)) {
+            gActiveAuth = tok;
+            gAuthByUin[tok.uin] = tok;
+            std::printf("%s [auth] Minted fresh s2/s2t via acc #1 (UIN %lld)\n", timeStr().c_str(), (long long)tok.uin);
             std::fflush(stdout);
             return gActiveAuth;
         }
     }
-    return gActiveAuth;
+    if (!forceRefresh && !gActiveAuth.s2.empty() && (now - gActiveAuth.ts < CONFIG::AUTH_TTL_SEC)) {
+        return gActiveAuth;
+    }
+    return AuthToken{};
 }
 
 AuthToken ensureAuthForUin(int64_t targetUin) {
@@ -871,7 +860,7 @@ AuthToken ensureAuthForUin(int64_t targetUin) {
         if (it != gAuthByUin.end() && !it->second.s2.empty() && (now - it->second.ts < CONFIG::AUTH_TTL_SEC)) {
             return it->second;
         }
-        for (const auto& acc : gPool) {
+        for (const auto& acc : gAllPool) {
             if (acc.uin == targetUin) {
                 AuthToken tok;
                 if (loginAccountForS2(acc, tok)) {
@@ -1805,6 +1794,16 @@ struct DiscordWsConn {
         return true;
     }
 
+    bool pollReadable(int timeoutMs) {
+        if (!extra.empty() || (ssl && SSL_pending(ssl) > 0)) return true;
+        if (sock == BAD_SOCK) return false;
+        fd_set rfds;
+        FD_ZERO(&rfds);
+        FD_SET(sock, &rfds);
+        timeval tv{timeoutMs / 1000, (timeoutMs % 1000) * 1000};
+        return select(sock + 1, &rfds, nullptr, nullptr, &tv) > 0;
+    }
+
     bool sendText(const std::string& s) {
         return sendFrame(1, reinterpret_cast<const uint8_t*>(s.data()), s.size());
     }
@@ -1948,7 +1947,7 @@ json buildFullProfileEmbed(int64_t targetUin) {
     if (nick.empty()) nick = jstr(p, "NickName", jstr(p, "nickName", jstr(p, "name")));
     bool found = !nick.empty() || !base.empty() || (fi.is_object() && !fi.empty());
 
-    bool online = fi.is_object() && fi.value("online", false);
+    bool online = fi.is_object() && fi.contains("online") && ((fi["online"].is_boolean() && fi["online"].get<bool>()) || (fi["online"].is_number_integer() && fi["online"].get<int64_t>() != 0));
     json rs = (fi.is_object() && fi.contains("statusinfo")) ? parseLuaStatusinfo(fi["statusinfo"]) : json::object();
     json rstat = (fi.is_object() && fi.contains("roomstatus") && fi["roomstatus"].is_object()) ? fi["roomstatus"] : json::object();
     std::string rid = jstr(rs, "room_id", jstr(rstat, "roomid"));
@@ -2211,7 +2210,7 @@ void runWatchLoop(const std::string& token, std::atomic<bool>& stopFlag) {
             if (stopFlag.load()) break;
             json fi = cpQueryFriendInfo(w.uin);
             if (!fi.is_object() || fi.empty()) continue;
-            bool online = fi.value("online", false);
+            bool online = fi.contains("online") && ((fi["online"].is_boolean() && fi["online"].get<bool>()) || (fi["online"].is_number_integer() && fi["online"].get<int64_t>() != 0));
             json rs = parseLuaStatusinfo(fi.contains("statusinfo") ? fi["statusinfo"] : json());
             std::string rid = jstr(rs, "room_id");
             if (rid.empty() && fi.contains("roomstatus") && fi["roomstatus"].is_object()) {
@@ -2235,7 +2234,9 @@ void runWatchLoop(const std::string& token, std::atomic<bool>& stopFlag) {
 }
 
 void handleDiscordCommand(const std::string& token, const json& msg) {
-    if (msg.contains("author") && msg["author"].is_object() && msg["author"].value("bot", false)) return;
+    if (msg.contains("author") && msg["author"].is_object()
+        && msg["author"].contains("bot") && msg["author"]["bot"].is_boolean()
+        && msg["author"]["bot"].get<bool>()) return;
     std::string content = jstr(msg, "content");
     if (content.empty()) return;
     char pfx = content[0];
@@ -2479,7 +2480,7 @@ void runDiscordBotLoop(const std::string& token, std::atomic<bool>& stopFlag) {
     std::printf("%s [discord] Starting headless Discord Gateway listener...\n", timeStr().c_str());
     std::fflush(stdout);
     std::string sessionId;
-    int64_t lastSeq = -1;
+    std::atomic<int64_t> lastSeq{-1};
     while (!stopFlag.load()) {
         DiscordWsConn ws;
         if (!ws.connect("gateway.discord.gg", "/?v=10&encoding=json")) {
@@ -2488,31 +2489,53 @@ void runDiscordBotLoop(const std::string& token, std::atomic<bool>& stopFlag) {
         }
         std::atomic<bool> alive{true};
         std::atomic<int> hbMs{41250};
+#ifdef _WIN32
         std::thread hbThread;
+#else
+        double nextHbTs = 0.0;
+#endif
         std::string raw;
-        while (!stopFlag.load() && alive.load() && ws.recvText(raw)) {
+        while (!stopFlag.load() && alive.load()) {
+#ifndef _WIN32
+            if (nextHbTs > 0.0 && nowSec() >= nextHbTs) {
+                nextHbTs = nowSec() + (hbMs.load() / 1000.0);
+                int64_t seq = lastSeq.load();
+                json seqV = (seq >= 0) ? json(seq) : json(nullptr);
+                if (!ws.sendText(json{{"op", 1}, {"d", seqV}}.dump())) break;
+            }
+            if (!ws.pollReadable(250)) continue;
+#endif
+            if (!ws.recvText(raw)) break;
             json pkt;
             try { pkt = json::parse(raw); } catch (...) { continue; }
             if (!pkt.is_object()) continue;
-            if (pkt.contains("s") && pkt["s"].is_number_integer()) lastSeq = pkt["s"].get<int64_t>();
+            if (pkt.contains("s") && pkt["s"].is_number_integer()) lastSeq.store(pkt["s"].get<int64_t>());
             int op = (int)jint(pkt, "op", -1);
             const json& d = pkt.contains("d") ? pkt["d"] : json();
             if (op == 10 && d.is_object()) {
                 hbMs.store(std::max(5000, (int)jint(d, "heartbeat_interval", 41250)));
-                hbThread = std::thread([&ws, &alive, &stopFlag, &hbMs, &lastSeq]() {
-                    int waited = 0;
-                    while (!stopFlag.load() && alive.load()) {
-                        sleepMs(250);
-                        waited += 250;
-                        if (waited >= hbMs.load()) {
-                            waited = 0;
-                            json seqV = (lastSeq >= 0) ? json(lastSeq) : json(nullptr);
-                            if (!ws.sendText(json{{"op", 1}, {"d", seqV}}.dump())) break;
+#ifndef _WIN32
+                nextHbTs = nowSec() + (hbMs.load() / 1000.0);
+#else
+                if (!hbThread.joinable()) {
+                    hbThread = std::thread([&ws, &alive, &stopFlag, &hbMs, &lastSeq]() {
+                        int waited = 0;
+                        while (!stopFlag.load() && alive.load()) {
+                            sleepMs(250);
+                            waited += 250;
+                            if (waited >= hbMs.load()) {
+                                waited = 0;
+                                int64_t seq = lastSeq.load();
+                                json seqV = (seq >= 0) ? json(seq) : json(nullptr);
+                                if (!ws.sendText(json{{"op", 1}, {"d", seqV}}.dump())) break;
+                            }
                         }
-                    }
-                });
-                if (!sessionId.empty() && lastSeq >= 0) {
-                    ws.sendText(json{{"op", 6}, {"d", {{"token", token}, {"session_id", sessionId}, {"seq", lastSeq}}}}.dump());
+                    });
+                }
+#endif
+                int64_t seq = lastSeq.load();
+                if (!sessionId.empty() && seq >= 0) {
+                    ws.sendText(json{{"op", 6}, {"d", {{"token", token}, {"session_id", sessionId}, {"seq", seq}}}}.dump());
                 } else {
                     ws.sendText(json{{"op", 2}, {"d", {
                         {"token", token},
@@ -2521,10 +2544,11 @@ void runDiscordBotLoop(const std::string& token, std::atomic<bool>& stopFlag) {
                     }}}.dump());
                 }
             } else if (op == 1) {
-                json seqV = (lastSeq >= 0) ? json(lastSeq) : json(nullptr);
+                int64_t seq = lastSeq.load();
+                json seqV = (seq >= 0) ? json(seq) : json(nullptr);
                 ws.sendText(json{{"op", 1}, {"d", seqV}}.dump());
             } else if (op == 7 || op == 9) {
-                if (op == 9) { sessionId.clear(); lastSeq = -1; }
+                if (op == 9) { sessionId.clear(); lastSeq.store(-1); }
                 break;
             } else if (op == 0) {
                 std::string t = jstr(pkt, "t");
@@ -2533,13 +2557,17 @@ void runDiscordBotLoop(const std::string& token, std::atomic<bool>& stopFlag) {
                     std::printf("%s [discord] Gateway READY (headless commands active: ?dongkhac, ?dongcloud, ?treocloud, ?cloudstatus)\n", timeStr().c_str());
                     std::fflush(stdout);
                 } else if (t == "MESSAGE_CREATE" && d.is_object()) {
-                    std::thread([token, d]() { handleDiscordCommand(token, d); }).detach();
+                    std::thread([token, d]() {
+                        try { handleDiscordCommand(token, d); } catch (...) {}
+                    }).detach();
                 }
             }
         }
         alive.store(false);
         ws.close();
+#ifdef _WIN32
         if (hbThread.joinable()) hbThread.join();
+#endif
         if (!stopFlag.load()) sleepMs(3000);
     }
 }
@@ -2679,13 +2707,17 @@ int main(int argc, char* argv[]) {
         json mapsSnap = json::object();
         std::string summaryLine;
 
+        std::string holdUinStr = std::to_string(auth.uin);
+        std::string mainUinStr;
+        { std::lock_guard<std::mutex> lk(gAuthMtx); mainUinStr = gMainUinStr; }
+
         for (const auto& [wid, mname] : curMapList) {
             const auto& rooms = liveByMap[wid];
             std::set<std::string> myLiveIds;
             for (const auto& rm : rooms) {
                 std::string ou = jstr(rm, "owner_uin");
                 std::string rid = jstr(rm, "room_id");
-                if (isOwnedUin(ou) || pending.count(rid)) {
+                if (ou == holdUinStr || ou == mainUinStr || pending.count(rid)) {
                     myLiveIds.insert(rid);
                 }
             }
@@ -2722,7 +2754,11 @@ int main(int argc, char* argv[]) {
                 if (cr.value("ok", false)) {
                     std::string rid = jstr(cr, "room_id");
                     pending[rid] = {wid, nowSec()};
-                    { std::lock_guard<std::mutex> lk(gHoldMtx); gRuntimeSpawnedIds.insert(rid); }
+                    {
+                        std::lock_guard<std::mutex> lk(gHoldMtx);
+                        gRuntimeSpawnedIds.insert(rid);
+                        if (gRuntimeSpawnedIds.size() > 2000) gRuntimeSpawnedIds.erase(gRuntimeSpawnedIds.begin());
+                    }
                     ++openedNow;
                     ++totalSpawned;
                 }
