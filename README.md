@@ -11,7 +11,7 @@ MiniWorld 24/7 Headless Cloud Room Keeper (C++17).
 
 - Secret bat buoc: `MW_BOT_POOL_JSON` (dan noi dung `mw_bot_pool.json` — bot tu dong ghim co dinh duy nhat Acc #1 dau tien de treo phong, khong xoay sang acc 2..N va khong tu tao acc khach).
 - Bien tuy chon:
-  - `MW_TARGET_PER_MAP`: so phong giu moi map (mac dinh `30`).
+  - `MW_TARGET_PER_MAP`: so phong giu moi map (mac dinh `10`).
   - `MW_PRESET_KEY`: `both_main`, `hat_main`, hoac `chat_main`.
   - `MW_MAX_PLAYER`: gioi han nguoi moi phong (mac dinh `6`).
   - `MW_SELF_UIN`: UID chinh cua ban (mac dinh `1320892358`) de khong tao trung khi mo PC.

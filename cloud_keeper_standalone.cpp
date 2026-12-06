@@ -1621,7 +1621,7 @@ void runHealthServer(int port, std::atomic<bool>& stopFlag) {
 // Cross-platform Discord Gateway v10 + REST Bot (headless, optional DISCORD_TOKEN)
 // ---------------------------------------------------------------------------
 std::atomic<bool> gHoldEnabled{true};
-std::atomic<int> gHoldTarget{30};
+std::atomic<int> gHoldTarget{10};
 std::string gHoldPreset = "all_4";
 std::mutex gHoldMtx;
 std::set<std::string> gRuntimeSpawnedIds;
@@ -2608,7 +2608,7 @@ int main(int argc, char* argv[]) {
         else if (a == "--close-all") { runCloseOnly = true; closeMode = CloseMode::ALL_ROOMS; }
     }
 
-    int targetPerMap = std::max(1, envInt("MW_TARGET_PER_MAP", 30));
+    int targetPerMap = std::max(1, envInt("MW_TARGET_PER_MAP", 10));
     int maxPlayer = std::max(1, std::min(envInt("MW_MAX_PLAYER", 6), 40));
     std::string presetKey = envStr("MW_PRESET_KEY", "all_4");
     std::string password = envStr("MW_PASSWORD", "");
@@ -2704,6 +2704,7 @@ int main(int argc, char* argv[]) {
         }
 
         std::vector<std::pair<std::string, std::string>> createJobs;
+        std::vector<std::pair<std::string, std::string>> trimJobs;
         json mapsSnap = json::object();
         std::string summaryLine;
 
@@ -2714,11 +2715,14 @@ int main(int argc, char* argv[]) {
         for (const auto& [wid, mname] : curMapList) {
             const auto& rooms = liveByMap[wid];
             std::set<std::string> myLiveIds;
+            std::vector<std::string> emptyOwnRids;
             for (const auto& rm : rooms) {
                 std::string ou = jstr(rm, "owner_uin");
                 std::string rid = jstr(rm, "room_id");
                 if (ou == holdUinStr || ou == mainUinStr || pending.count(rid)) {
                     myLiveIds.insert(rid);
+                    bool emptyRoom = (!rm.contains("uin_list") || !rm["uin_list"].is_array() || rm["uin_list"].empty());
+                    if (emptyRoom && ou == holdUinStr) emptyOwnRids.push_back(rid);
                 }
             }
             int recentPending = 0;
@@ -2727,11 +2731,18 @@ int main(int argc, char* argv[]) {
                     ++recentPending;
                 }
             }
+            int buf = std::min(CONFIG::TARGET_BUFFER, std::max(1, curTarget / 8));
+            int ensureTarget = curTarget + buf;
             int effective = (int)myLiveIds.size() + recentPending;
-            int ensureTarget = curTarget + CONFIG::TARGET_BUFFER;
             int createN = std::min(std::max(0, ensureTarget - effective), CONFIG::MAX_ENSURE_PER_MAP);
             for (int i = 0; i < createN && (int)createJobs.size() < CONFIG::MAX_CREATES_PER_TICK; ++i) {
                 createJobs.push_back({wid, mname});
+            }
+            if ((int)myLiveIds.size() > ensureTarget + 1 && !emptyOwnRids.empty()) {
+                int excess = std::min((int)myLiveIds.size() - curTarget, (int)emptyOwnRids.size());
+                for (int i = 0; i < excess && (int)trimJobs.size() < 24; ++i) {
+                    trimJobs.push_back({emptyOwnRids[emptyOwnRids.size() - 1 - (size_t)i], wid});
+                }
             }
             mapsSnap[wid] = {{"map_name", mname}, {"live_total", rooms.size()}, {"mine", myLiveIds.size()}, {"creating", createN}, {"target", curTarget}};
             if (!summaryLine.empty()) summaryLine += " | ";
@@ -2739,10 +2750,26 @@ int main(int argc, char* argv[]) {
         }
 
         int openedNow = 0;
+        int trimmedNow = 0;
+        if (!dryRun && !trimJobs.empty()) {
+            std::vector<std::pair<std::string, std::future<json>>> tfuts;
+            for (const auto& [rid, wid] : trimJobs) {
+                tfuts.push_back({rid, std::async(std::launch::async, [rid, wid]() {
+                    return closeCloudRoom(rid, wid);
+                })});
+            }
+            for (auto& [rid, fut] : tfuts) {
+                json tr = fut.get();
+                if (tr.value("ok", false) || tr.value("already_closed", false)) {
+                    pending.erase(rid);
+                    ++trimmedNow;
+                }
+            }
+        }
         if (dryRun) {
             openedNow = (int)createJobs.size();
-            std::printf("%s [keeper] DRY RUN would create %d room(s) | %s\n", timeStr().c_str(), openedNow, summaryLine.c_str());
-        } else if (!createJobs.empty()) {
+            std::printf("%s [keeper] DRY RUN would create %d, trim %zu room(s) | %s\n", timeStr().c_str(), openedNow, trimJobs.size(), summaryLine.c_str());
+        } else if (!createJobs.empty() || trimmedNow > 0) {
             std::vector<std::pair<std::string, std::future<json>>> cfuts;
             for (const auto& [wid, _mname] : createJobs) {
                 cfuts.push_back({wid, std::async(std::launch::async, [wid, maxPlayer, password]() {
@@ -2763,7 +2790,7 @@ int main(int argc, char* argv[]) {
                     ++totalSpawned;
                 }
             }
-            std::printf("%s [keeper] sync +%d opened | %s\n", timeStr().c_str(), openedNow, summaryLine.c_str());
+            std::printf("%s [keeper] sync +%d opened -%d trimmed | %s\n", timeStr().c_str(), openedNow, trimmedNow, summaryLine.c_str());
             std::fflush(stdout);
         } else if (now - lastHeartbeat >= 60.0) {
             lastHeartbeat = now;

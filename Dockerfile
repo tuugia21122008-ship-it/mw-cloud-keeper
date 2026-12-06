@@ -20,7 +20,7 @@ WORKDIR /home/appuser
 COPY --from=builder /cloud_keeper /home/appuser/cloud_keeper
 
 ENV PORT=7860
-ENV MW_TARGET_PER_MAP=30
+ENV MW_TARGET_PER_MAP=10
 ENV MW_PRESET_KEY=both_main
 ENV MW_MAX_PLAYER=6
 ENV MW_SELF_UIN=1320892358
