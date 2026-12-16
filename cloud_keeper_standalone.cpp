@@ -1557,15 +1557,16 @@ CloseBatchResult closeCloudRoomsDetailed(
 
 std::vector<std::pair<std::string, std::string>> resolvePresetMaps(const std::string& preset) {
     std::string k = toLowerAscii(trim(preset));
-    if (k == "all_4" || k == "all4" || k == "4map" || k == "all") {
+    if (k == "all_4" || k == "all4" || k == "4map" || k == "all" || k == "both_main" || k == "2map") {
         return {
-            {"36521411564844", "Hat (Moi)"},
-            {"2750024525865", "Tro chuyen New"},
-            {"28979242605730", "tro chuyen"},
-            {"93841824859991", "Hat Version New"}
+            {"65245988414142", "Hat ( Moi )"},
+            {"28979242605730", "tro chuyen"}
         };
     }
-    if (k == "hat" || k == "hat_main" || k == "36521411564844") {
+    if (k == "hat" || k == "hat_main" || k == "65245988414142") {
+        return {{"65245988414142", "Hat ( Moi )"}};
+    }
+    if (k == "36521411564844") {
         return {{"36521411564844", "Hat (Moi)"}};
     }
     if (k == "hat_vnew" || k == "hatvnew" || k == "93841824859991") {
@@ -1577,17 +1578,12 @@ std::vector<std::pair<std::string, std::string>> resolvePresetMaps(const std::st
     if (k == "chat_old" || k == "trochuyen" || k == "28979242605730") {
         return {{"28979242605730", "tro chuyen"}};
     }
-    if (k == "both_main" || k == "2map") {
-        return {
-            {"36521411564844", "Hat (Moi)"},
-            {"2750024525865", "Tro chuyen New"}
-        };
+    if (isAllDigits(k) && k.size() >= 10) {
+        return {{k, "Map " + k}};
     }
     return {
-        {"36521411564844", "Hat (Moi)"},
-        {"2750024525865", "Tro chuyen New"},
-        {"28979242605730", "tro chuyen"},
-        {"93841824859991", "Hat Version New"}
+        {"65245988414142", "Hat ( Moi )"},
+        {"28979242605730", "tro chuyen"}
     };
 }
 
