@@ -572,9 +572,9 @@ bool sendAllBytes(SockType s, const void* data, size_t len) {
 }
 
 bool fetchWsS2(int64_t uin, const std::string& token, const std::string& devId, std::string& outS2, std::string& outS2t) {
-    HttpResp cResp = httpReq("GET", CONFIG::ACCHM_WS_CONN_URL, "", {}, 5000);
-    if (!cResp.ok()) return false;
-    std::string rest = trim(cResp.body);
+    HttpResp cResp = httpReq("GET", CONFIG::ACCHM_WS_CONN_URL, "", {{"User-Agent", "MiniWorld/1.7.15"}}, 5000);
+    std::string rest = cResp.ok() ? trim(cResp.body) : "";
+    if (rest.empty()) rest = "ws://acchm-vnz.miniworldgame.com:4011/";
     if (rest.rfind("ws://", 0) == 0) rest = rest.substr(5);
     else if (rest.rfind("http://", 0) == 0) rest = rest.substr(7);
     if (rest.empty()) return false;
@@ -758,8 +758,7 @@ void loadPoolAccounts() {
             std::string p = jstr(el, "passwd");
             std::string d = jstr(el, "dev_id");
             if (u > 1000 && !p.empty() && !d.empty()) {
-                // Pin active Cloud holding strictly to Account #1; keep full pool only for kick-skip & cleanup.
-                if (gPool.empty()) gPool.push_back({u, p, d});
+                gPool.push_back({u, p, d});
                 gAllPool.push_back({u, p, d});
                 gOwnedUins.insert(std::to_string(u));
             }
@@ -815,35 +814,48 @@ bool loginAccountForS2(const PoolAccount& acc, AuthToken& outTok) {
     return true;
 }
 
+size_t gPoolCursor = 0;
+
 AuthToken ensureAuth(bool forceRefresh = false) {
     std::lock_guard<std::mutex> lk(gAuthMtx);
     double now = nowSec();
     if (!gActiveAuth.s2.empty()) {
         double age = now - gActiveAuth.ts;
         if (!forceRefresh && age < CONFIG::AUTH_TTL_SEC) return gActiveAuth;
-        // Guard against parallel createCloudRoom retries hammering acchm login on Account #1.
+        // Guard against parallel createCloudRoom retries hammering acchm login.
         if (forceRefresh && age < CONFIG::AUTH_FORCE_MIN_AGE_SEC) return gActiveAuth;
     }
     if (gPool.empty()) {
         if (now - gLastMissingLogTs >= 30.0) {
             gLastMissingLogTs = now;
-            std::printf("%s [auth] ERROR: Missing Account #1 in MW_BOT_POOL_JSON / mw_bot_pool.json\n", timeStr().c_str());
+            std::printf("%s [auth] ERROR: Missing accounts in MW_BOT_POOL_JSON / mw_bot_pool.json\n", timeStr().c_str());
             std::fflush(stdout);
         }
         return AuthToken{};
     }
 
-    const PoolAccount& acc1 = gPool[0];
-    for (int attempt = 0; attempt < 2; ++attempt) {
-        if (attempt > 0) sleepMs(250);
+    const size_t nPool = gPool.size();
+    const size_t maxTries = std::min<size_t>(nPool, 12);
+    size_t startIdx = (gPoolCursor < nPool) ? gPoolCursor : 0;
+    if (forceRefresh && nPool > 1) {
+        startIdx = (startIdx + 1) % nPool;
+    }
+    for (size_t step = 0; step < maxTries; ++step) {
+        size_t idx = (startIdx + step) % nPool;
+        const PoolAccount& acc = gPool[idx];
         AuthToken tok;
-        if (loginAccountForS2(acc1, tok)) {
+        if (loginAccountForS2(acc, tok)) {
+            gPoolCursor = idx;
             gActiveAuth = tok;
             gAuthByUin[tok.uin] = tok;
-            std::printf("%s [auth] Minted fresh s2/s2t via acc #1 (UIN %lld)\n", timeStr().c_str(), (long long)tok.uin);
+            std::printf("%s [auth] Minted fresh s2/s2t via pool #%zu (UIN %lld)\n",
+                        timeStr().c_str(), idx + 1, (long long)tok.uin);
             std::fflush(stdout);
             return gActiveAuth;
         }
+        std::printf("%s [auth] Login failed for pool #%zu (UIN %lld), trying next...\n",
+                    timeStr().c_str(), idx + 1, (long long)acc.uin);
+        std::fflush(stdout);
     }
     if (!forceRefresh && !gActiveAuth.s2.empty() && (now - gActiveAuth.ts < CONFIG::AUTH_TTL_SEC)) {
         return gActiveAuth;
