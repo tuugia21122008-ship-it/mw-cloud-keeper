@@ -1560,30 +1560,31 @@ std::vector<std::pair<std::string, std::string>> resolvePresetMaps(const std::st
     if (k == "all_4" || k == "all4" || k == "4map" || k == "all" || k == "both_main" || k == "2map") {
         return {
             {"65245988414142", "Hat ( Moi )"},
-            {"28979242605730", "tro chuyen"}
+            {"47164269242887", "Map tim ny"},
+            {"76906829128475", "Tro chuyen New"},
+            {"43101315283232", "HAT(Moi)"}
         };
     }
     if (k == "hat" || k == "hat_main" || k == "65245988414142") {
         return {{"65245988414142", "Hat ( Moi )"}};
     }
-    if (k == "36521411564844") {
-        return {{"36521411564844", "Hat (Moi)"}};
+    if (k == "47164269242887" || k == "timny") {
+        return {{"47164269242887", "Map tim ny"}};
     }
-    if (k == "hat_vnew" || k == "hatvnew" || k == "93841824859991") {
-        return {{"93841824859991", "Hat Version New"}};
+    if (k == "76906829128475" || k == "chat" || k == "chat_main") {
+        return {{"76906829128475", "Tro chuyen New"}};
     }
-    if (k == "chat" || k == "chat_main" || k == "2750024525865") {
-        return {{"2750024525865", "Tro chuyen New"}};
-    }
-    if (k == "chat_old" || k == "trochuyen" || k == "28979242605730") {
-        return {{"28979242605730", "tro chuyen"}};
+    if (k == "43101315283232") {
+        return {{"43101315283232", "HAT(Moi)"}};
     }
     if (isAllDigits(k) && k.size() >= 10) {
         return {{k, "Map " + k}};
     }
     return {
         {"65245988414142", "Hat ( Moi )"},
-        {"28979242605730", "tro chuyen"}
+        {"47164269242887", "Map tim ny"},
+        {"76906829128475", "Tro chuyen New"},
+        {"43101315283232", "HAT(Moi)"}
     };
 }
 
